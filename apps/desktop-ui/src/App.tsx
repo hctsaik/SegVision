@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnnotationCanvas } from "./canvas";
-import { resolveHost, type DatasetItemSummary, type HostClient, type Snapshot } from "./host";
+import {
+  resolveHost,
+  type DatasetItemSummary,
+  type DatasetWorkStatus,
+  type HostClient,
+  type Snapshot,
+} from "./host";
 import {
   backendLabel,
   candidateSourceLabel,
@@ -218,6 +224,7 @@ function Workspace({ client }: { client: HostClient }) {
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [itemSearch, setItemSearch] = useState("");
   const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [datasetWorkCounts, setDatasetWorkCounts] = useState<DatasetWorkStatus["counts"] | null>(null);
   const [loadingItems, setLoadingItems] = useState(false);
   const [datasetPageError, setDatasetPageError] = useState<string | null>(null);
   const [openingDataset, setOpeningDataset] = useState(false);
@@ -264,6 +271,16 @@ function Workspace({ client }: { client: HostClient }) {
     });
   }, [items, itemSearch, statusFilter]);
   const progress = useMemo(() => {
+    if (datasetWorkCounts) {
+      return {
+        accepted: datasetWorkCounts.accepted ?? 0,
+        draft: datasetWorkCounts.draft ?? 0,
+        review: datasetWorkCounts["needs-review"] ?? 0,
+        failure:
+          (datasetWorkCounts["save-failed"] ?? 0) +
+          (datasetWorkCounts["conflict-or-corrupt"] ?? 0),
+      };
+    }
     const counts = { accepted: 0, draft: 0, review: 0, failure: 0 };
     for (const item of items) {
       if (item.status === "accepted") counts.accepted += 1;
@@ -272,7 +289,7 @@ function Workspace({ client }: { client: HostClient }) {
       if (item.status === "save-failed" || item.status === "conflict-or-corrupt") counts.failure += 1;
     }
     return counts;
-  }, [items]);
+  }, [datasetWorkCounts, items]);
   const frozenRegionKey = `${snapshot?.protocol_session_id ?? ""}:${frozenRegions
     .map((region) => region.region_id)
     .join("|")}`;
@@ -469,6 +486,7 @@ function Workspace({ client }: { client: HostClient }) {
       const latest = useViewStore.getState();
       if (requestEpoch !== datasetEpoch.current || latest.datasetId !== datasetId) return;
       latest.refreshDatasetItemStatuses(status.items);
+      setDatasetWorkCounts(status.counts);
       setDatasetPageError(null);
     } catch (error) {
       if (
@@ -498,6 +516,9 @@ function Workspace({ client }: { client: HostClient }) {
       setNextCursor(listed.next_cursor);
       setLoadingItems(false);
       setDataset(grant.grant_id, opened.dataset_id, listed.items, opened.item_count);
+      setDatasetWorkCounts(null);
+      await refreshDatasetWorkStatus(opened.dataset_id, openEpoch);
+      if (epoch !== navigationEpoch.current || openEpoch !== datasetEpoch.current) return;
       const first = listed.items[0];
       if (first) await openItem(first.item_id);
     } catch (error) {
@@ -1010,7 +1031,13 @@ function Workspace({ client }: { client: HostClient }) {
               setEngine("recovering");
               void client.engineRestart()
                 .then(() => client.engineHealth())
-                .then((health) => setEngine(health.ready ? "ready" : "engine_unavailable"))
+                .then((health) => {
+                  setEngine(health.ready ? "ready" : "engine_unavailable");
+                  setBackendName(health.backend?.name ?? null);
+                  setUiError(
+                    health.ready ? null : `標註引擎尚未就緒：${health.setup_state}`,
+                  );
+                })
                 .catch((error) => {
                   setEngine("engine_unavailable");
                   setUiError(operatorMessage(error));
@@ -1073,8 +1100,10 @@ function Workspace({ client }: { client: HostClient }) {
           {datasetPageError ? (
             <div data-testid="dataset-page-error" className="muted-line" role="alert">{datasetPageError}</div>
           ) : null}
-          <div data-testid="work-progress" className="muted-line">
-            {`已接受 ${progress.accepted} · 草稿 ${progress.draft} · 待複核 ${progress.review} · 未解決 ${progress.failure}（已載入項目）`}
+          <div data-testid="work-progress">
+            <div className="muted-line">{`已完成 ${progress.accepted + progress.review} / ${datasetItemCount ?? items.length}（${datasetWorkCounts ? "全資料集" : "已載入項目"}）`}</div>
+            <div className="muted-line">{`已接受 ${progress.accepted} · 草稿 ${progress.draft}`}</div>
+            <div className="muted-line">{`待複核 ${progress.review} · 未解決 ${progress.failure}`}</div>
           </div>
           <ul data-testid="item-list">
             {filteredItems.map((item) => (

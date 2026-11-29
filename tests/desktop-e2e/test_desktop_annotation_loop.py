@@ -705,3 +705,107 @@ def test_nativeapp_public_same_origin_web_host_reaches_visible_segmentation_flow
             browser.close()
     finally:
         _stop(host)
+
+
+@pytest.mark.skipif(os.environ.get("SEGVISION_SKIP_PLAYWRIGHT") == "1", reason="playwright disabled")
+def test_nativeapp_engine_restart_clears_transient_health_error(tmp_path: Path):
+    """A recovered sidecar clears the stale error in the NativeApp React header."""
+    pytest.importorskip("playwright.sync_api")
+    nativeapp_root = Path(os.environ["NATIVEAPP_V2_ROOT"]).expanduser().resolve()
+    wrapper = nativeapp_root / "integrations" / "segvision" / "http_server.py"
+    if not wrapper.is_file():
+        pytest.fail(f"NativeApp SegVision integration host is missing: {wrapper}")
+    if not (UI / "dist" / "index.html").is_file():
+        pytest.fail(f"Build SegVision React before this E2E: {UI / 'dist'}")
+
+    host_port = _free_port()
+    host_url = f"http://127.0.0.1:{host_port}"
+    output = tmp_path / "output"
+    output.mkdir()
+    log_path = tmp_path / "engine-restart-host.log"
+    env = os.environ.copy()
+    env.update(
+        {
+            "CUDA_VISIBLE_DEVICES": "-1",
+            "SEGVISION_SOURCE": str(ROOT),
+            "SEGVISION_UI_DIST": str(UI / "dist"),
+            "SEGVISION_DATASET": str(ROOT / "testdata" / "desktop-smoke"),
+            "SEGVISION_OUTPUT": str(output),
+            "SEGVISION_PREFER_REAL": "0",
+            "SEGVISION_ACTOR": "scripted_test",
+        }
+    )
+    env.pop("NATIVEAPP_APP_ID", None)
+
+    with log_path.open("w", encoding="utf-8") as log_file:
+        host = subprocess.Popen(
+            [
+                sys.executable,
+                str(wrapper),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(host_port),
+                "--root",
+                str(ROOT),
+            ],
+            cwd=str(nativeapp_root),
+            env=env,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+        )
+    try:
+        try:
+            _wait_http(host_url + "/health", timeout=45)
+        except RuntimeError as exc:
+            detail = log_path.read_text(encoding="utf-8", errors="replace")
+            raise RuntimeError(f"NativeApp SegVision web host failed to start:\n{detail}") from exc
+
+        from playwright.sync_api import expect, sync_playwright
+
+        with sync_playwright() as playwright:
+            browser = _launch_chromium(playwright)
+            page = browser.new_page()
+            page_errors: list[str] = []
+            health_requests = {"count": 0}
+            page.on("pageerror", lambda error: page_errors.append(str(error)))
+
+            def fail_first_browser_health(route):
+                request = route.request
+                if (
+                    request.method == "GET"
+                    and request.url.endswith("/v1/health")
+                    and health_requests["count"] == 0
+                ):
+                    health_requests["count"] += 1
+                    route.fulfill(
+                        status=503,
+                        content_type="application/json",
+                        body=json.dumps({"detail": "synthetic transient health failure"}),
+                    )
+                    return
+                if request.method == "GET" and request.url.endswith("/v1/health"):
+                    health_requests["count"] += 1
+                route.continue_()
+
+            page.route("**/v1/health", fail_first_browser_health)
+            page.goto(host_url)
+            expect(page.get_by_test_id("engine-state")).to_have_attribute(
+                "data-state", "engine_unavailable", timeout=15_000
+            )
+            expect(page.get_by_test_id("operation-error")).to_contain_text(
+                "無法連上標註引擎。", timeout=15_000
+            )
+
+            page.get_by_test_id("restart-engine").click()
+            expect(page.get_by_test_id("engine-state")).to_have_attribute(
+                "data-state", "ready", timeout=15_000
+            )
+            expect(page.get_by_test_id("backend-name")).to_have_attribute("data-backend", "fake")
+            expect(page.get_by_test_id("engine-banner")).to_have_count(0)
+            expect(page.get_by_test_id("operation-error")).to_have_count(0)
+            assert health_requests["count"] == 2, health_requests
+            assert not page_errors, page_errors
+            browser.close()
+    finally:
+        _stop(host)
