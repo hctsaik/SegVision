@@ -21,6 +21,15 @@ import { DEFAULT_CLASS_ID, useViewStore } from "./store";
 import { uniqueWarnings, warningMessageZh } from "./warnings";
 import { installNativeAppClosePrompt, isNativeAppJobActive } from "./nativeAppClose";
 
+const itemStatusLabel: Record<NonNullable<DatasetItemSummary["status"]>, string> = {
+  unstarted: "未開始",
+  draft: "草稿",
+  accepted: "已接受",
+  "needs-review": "待複核",
+  "save-failed": "儲存失敗",
+  "conflict-or-corrupt": "衝突或損壞",
+};
+
 export function operatorMessage(error: unknown): string {
   const raw =
     error instanceof Error && error.message
@@ -59,7 +68,7 @@ export function operatorMessage(error: unknown): string {
     return "沒有選擇資料夾。請再按「開啟圖片資料夾」或「儲存遮罩」並選一個資料夾。";
   }
   if (code === "engine_unreachable" || /Failed to fetch/i.test(raw)) {
-    return "連不上標註引擎。請再試一次，或選一個資料夾名稱不含中文的路徑。";
+    return "連不上標註引擎。請重新啟動引擎，再試一次。";
   }
   if (code === "revision_conflict") {
     return "影像在你操作時已變更。請再畫一次框。";
@@ -135,7 +144,7 @@ function CandidateCard(props: {
   index: number;
   candidate: Snapshot["candidates"][number];
   selected: boolean;
-  onSelect: () => void;
+  onSelect: (fromPointer: boolean) => void;
 }) {
   const ignore = useCallback(() => undefined, []);
   const url = useAssetUrl(props.client, props.candidate.mask_token, ignore);
@@ -143,8 +152,10 @@ function CandidateCard(props: {
     <button
       type="button"
       data-testid={`candidate-${props.index}`}
+      aria-pressed={props.selected}
+      aria-label={`選項 ${props.index}：${candidateSourceLabel(props.candidate.source)}`}
       className={props.selected ? "candidate selected" : "candidate"}
-      onClick={props.onSelect}
+      onClick={(event) => props.onSelect(event.detail > 0)}
     >
       <span className="candidate-index">{props.index}</span>
       {url ? <img className="candidate-thumb" src={url} alt="" /> : <span className="candidate-thumb placeholder" />}
@@ -227,7 +238,12 @@ function Workspace({ client }: { client: HostClient }) {
   const [datasetWorkCounts, setDatasetWorkCounts] = useState<DatasetWorkStatus["counts"] | null>(null);
   const [loadingItems, setLoadingItems] = useState(false);
   const [datasetPageError, setDatasetPageError] = useState<string | null>(null);
-  const [openingDataset, setOpeningDataset] = useState(false);
+  const [folderAction, setFolderAction] = useState<"dataset" | "output" | null>(null);
+  const [datasetDisplayName, setDatasetDisplayName] = useState<string | null>(null);
+  const [folderNotice, setFolderNotice] = useState<string | null>(null);
+  const [savingMask, setSavingMask] = useState(false);
+  const [resolvingNavigation, setResolvingNavigation] = useState(false);
+  const openingDataset = folderAction === "dataset";
   const [advancingItem, setAdvancingItem] = useState(false);
   // Frozen regions are intentionally kept in a small, explicit picker (a
   // "Dropbox") so unlocking never silently targets the last region.
@@ -237,13 +253,15 @@ function Workspace({ client }: { client: HostClient }) {
   const [labelmeCleanupAcknowledged, setLabelmeCleanupAcknowledged] = useState(false);
   const [labelmeReplaceDraft, setLabelmeReplaceDraft] = useState(false);
   const [promptMove, setPromptMove] = useState<{ sessionId: string; pointId: string } | null>(null);
-  const [dirtyNavigation, setDirtyNavigation] = useState<{
-    itemId: string;
-    carriedRoi?: { roi: number[]; classId: string };
-  } | null>(null);
+  const [dirtyNavigation, setDirtyNavigation] = useState<
+    | { kind: "dataset" }
+    | { kind: "item"; itemId: string; carriedRoi?: { roi: number[]; classId: string } }
+    | null
+  >(null);
   const [computePhase, setComputePhase] = useState<ComputePhase>("idle");
   const [backendName, setBackendName] = useState<string | null>(null);
   const [elapsed, setElapsed] = useState<number | null>(null);
+  const viewerShell = useRef<HTMLDivElement>(null);
   const timerOrigin = useRef<{ session: string; wall: number; base: number } | null>(null);
   const currentItem = items.find((item) => item.item_id === currentItemId) ?? null;
   const navigationEpoch = useRef(0);
@@ -252,7 +270,9 @@ function Workspace({ client }: { client: HostClient }) {
   const pageRequest = useRef<Promise<DatasetItemSummary[]> | null>(null);
   const advancingItemRef = useRef(false);
   const mutationQueue = useRef<Promise<void>>(Promise.resolve());
-  const outputPickerEpoch = useRef(0);
+  const folderActionRef = useRef<"dataset" | "output" | null>(null);
+  const savingMaskRef = useRef(false);
+  const resolvingNavigationRef = useRef(false);
   const nativeAppCloseStatus = useRef({ busy: true, draftDirty: true });
   const selectedCandidate = snapshot?.candidates.find(
     (candidate) => candidate.candidate_id === snapshot.selected_candidate_id,
@@ -307,10 +327,16 @@ function Workspace({ client }: { client: HostClient }) {
     [setUiError],
   );
   const imageUrl = useAssetUrl(client, snapshot?.assets.source_image, showAssetError);
-  const viewerMaskToken =
-    snapshot?.workflow_state === "IMAGE_OPEN"
-      ? currentItem?.gold_mask_token ?? null
-      : snapshot?.assets.mask ?? null;
+  const reopenedMask = snapshot?.workflow_state === "IMAGE_OPEN" && snapshot.assets.mask
+    ? snapshot.persist?.kind
+    : null;
+  const reopenedMaskStatus = reopenedMask === "accepted"
+    ? "已載入儲存的遮罩。可檢查結果，或重新框選標註。"
+    : reopenedMask === "needs_review"
+      ? "已載入待複核的遮罩。可檢查結果，或重新框選標註。"
+      : null;
+  const viewerMaskToken = snapshot?.assets.mask ??
+    (snapshot?.workflow_state === "IMAGE_OPEN" ? currentItem?.gold_mask_token ?? null : null);
   const maskUrl = useAssetUrl(client, viewerMaskToken, showAssetError);
   const lockedForegroundUrl = useAssetUrl(
     client,
@@ -376,7 +402,7 @@ function Workspace({ client }: { client: HostClient }) {
 
   function withSnap(work: (current: Snapshot) => Promise<Snapshot>) {
     const requested = useViewStore.getState().snapshot;
-    if (engine !== "ready" || !requested) return Promise.resolve();
+    if (engine !== "ready" || !requested || folderActionRef.current === "dataset" || resolvingNavigationRef.current) return Promise.resolve();
     const epoch = navigationEpoch.current;
     const sessionId = requested.protocol_session_id;
     const run = async () => {
@@ -498,48 +524,99 @@ function Workspace({ client }: { client: HostClient }) {
     }
   }
 
-  async function openDataset() {
-    const epoch = ++navigationEpoch.current;
-    const openEpoch = ++datasetEpoch.current;
-    setDatasetPageError(null);
-    pageRequest.current = null;
-    setLoadingItems(false);
-    setOpeningDataset(true);
-    mutationQueue.current = Promise.resolve();
+  function openDataset() {
+    if (folderActionRef.current || savingMaskRef.current || resolvingNavigationRef.current) return;
+    const current = useViewStore.getState().snapshot;
+    if (isNativeAppJobActive(current?.job?.status)) return;
+    if (current?.draft?.dirty) {
+      setDirtyNavigation({ kind: "dataset" });
+      return;
+    }
+    void selectDataset(false);
+  }
+
+  function beginFolderAction(kind: "dataset" | "output"): boolean {
+    if (folderActionRef.current) return false;
+    folderActionRef.current = kind;
+    setFolderAction(kind);
+    setFolderNotice(null);
+    setUiError(null);
+    return true;
+  }
+
+  function finishFolderAction() {
+    folderActionRef.current = null;
+    setFolderAction(null);
+  }
+
+  function handleFolderError(error: unknown, kind: "dataset" | "output") {
+    const message = error instanceof Error ? error.message : String(error);
+    if (
+      /folder (?:access|selection) (?:was )?cancel(?:led|ed)|no folder (?:was )?selected|沒有選擇資料夾/i.test(message) ||
+      /(?:"code"\s*:\s*"cancel(?:led|ed)"|^cancel(?:led|ed)(?:\s*:|$))/i.test(message)
+    ) {
+      setFolderNotice(kind === "dataset" ? "已取消選夾，保留目前的工作。" : "已取消選夾，保留原有的儲存設定。");
+    } else {
+      setUiError(operatorMessage(error));
+    }
+  }
+
+  async function selectDataset(discardCurrent: boolean) {
+    if (!beginFolderAction("dataset")) return;
     try {
-      setUiError(null);
       const grant = await client.pickerOpenFolder("dataset");
       const opened = await client.datasetsOpen(grant.grant_id);
       const listed = await client.datasetsListItems(opened.dataset_id);
-      if (epoch !== navigationEpoch.current || openEpoch !== datasetEpoch.current) return;
+      await mutationQueue.current;
+      const state = useViewStore.getState();
+      const current = state.snapshot;
+      if (current && discardCurrent) await discardDraft();
+      if (current) await client.sessionsClose(current.protocol_session_id, current.revision);
+      ++navigationEpoch.current;
+      ++datasetEpoch.current;
+      pageRequest.current = null;
       pageCursor.current = listed.next_cursor;
       setNextCursor(listed.next_cursor);
       setLoadingItems(false);
+      setDatasetPageError(null);
       setDataset(grant.grant_id, opened.dataset_id, listed.items, opened.item_count);
-      setDatasetWorkCounts(null);
-      await refreshDatasetWorkStatus(opened.dataset_id, openEpoch);
-      if (epoch !== navigationEpoch.current || openEpoch !== datasetEpoch.current) return;
+      setDatasetDisplayName(grant.display_name);
+      setItemSearch("");
+      setStatusFilter("all");
+      setSaveNote(null);
+      setRoiNote(null);
       const first = listed.items[0];
-      if (first) await openItem(first.item_id);
+      if (state.outputGrantId) await refreshDatasetWorkStatus(opened.dataset_id);
+      if (first && useViewStore.getState().datasetId === opened.dataset_id) void openItem(first.item_id, undefined, true);
     } catch (error) {
-      if (epoch === navigationEpoch.current) setUiError(operatorMessage(error));
+      handleFolderError(error, "dataset");
     } finally {
-      if (openEpoch === datasetEpoch.current) setOpeningDataset(false);
+      finishFolderAction();
     }
   }
 
   async function chooseOutputFolder(): Promise<boolean> {
-    const epoch = ++outputPickerEpoch.current;
+    if (!beginFolderAction("output")) return false;
     try {
-      setUiError(null);
       const grant = await client.pickerOpenFolder("output");
-      if (epoch !== outputPickerEpoch.current) return false;
       setOutputGrant(grant.grant_id, grant.display_name);
-      await refreshDatasetWorkStatus(useViewStore.getState().datasetId);
+      const before = useViewStore.getState();
+      await refreshDatasetWorkStatus(before.datasetId);
+      const current = useViewStore.getState();
+      const status = current.items.find((item) => item.item_id === current.currentItemId)?.status;
+      if (
+        !savingMaskRef.current && current.currentItemId &&
+        current.snapshot?.workflow_state === "IMAGE_OPEN" &&
+        current.snapshot.protocol_session_id === before.snapshot?.protocol_session_id &&
+        !current.snapshot.draft?.dirty &&
+        (status === "accepted" || status === "needs-review" || current.snapshot.assets.mask)
+      ) await openItem(current.currentItemId, undefined, true);
       return true;
     } catch (error) {
-      if (epoch === outputPickerEpoch.current) setUiError(operatorMessage(error));
+      handleFolderError(error, "output");
       return false;
+    } finally {
+      finishFolderAction();
     }
   }
 
@@ -562,10 +639,10 @@ function Workspace({ client }: { client: HostClient }) {
     bypassDirtyGuard = false,
   ) {
     const ds = useViewStore.getState().datasetId;
-    if (!ds) return;
+    if (!ds || (!bypassDirtyGuard && (folderActionRef.current || savingMaskRef.current || resolvingNavigationRef.current))) return;
     const current = useViewStore.getState().snapshot;
     if (!bypassDirtyGuard && current?.draft?.dirty) {
-      setDirtyNavigation({ itemId, carriedRoi });
+      setDirtyNavigation({ kind: "item", itemId, carriedRoi });
       return;
     }
     const epoch = ++navigationEpoch.current;
@@ -691,98 +768,106 @@ function Workspace({ client }: { client: HostClient }) {
     }
   }
 
+  async function discardDraft() {
+    const { datasetId, currentItemId, snapshot: current } = useViewStore.getState();
+    if (!client.draftsDiscard || !datasetId || !currentItemId) {
+      throw new Error("無法捨棄草稿，請保留目前工作並再試一次。");
+    }
+    await client.draftsDiscard(datasetId, currentItemId, current?.draft?.draft_id);
+  }
+
   async function resolveDirtyNavigation(action: "save" | "discard" | "cancel") {
     const pending = dirtyNavigation;
-    if (!pending) return;
+    if (!pending || resolvingNavigationRef.current) return;
     if (action === "cancel") {
       setDirtyNavigation(null);
       return;
     }
-    const state = useViewStore.getState();
-    const current = state.snapshot;
+    resolvingNavigationRef.current = true;
+    setResolvingNavigation(true);
     try {
+      await mutationQueue.current;
       setUiError(null);
       if (action === "save") {
-        if (!current || !client.draftsFlush) throw new Error("draft_flush_unavailable");
+        const current = useViewStore.getState().snapshot;
+        if (!current || !client.draftsFlush) throw new Error("無法儲存草稿，請保留目前工作並再試一次。");
         const flushed = await client.draftsFlush(current.protocol_session_id, current.revision);
+        if (flushed.draft?.state !== "saved" || flushed.draft.dirty) {
+          throw new Error("草稿尚未儲存，請再試一次。");
+        }
         applySnapshot(flushed);
-      } else if (client.draftsDiscard && state.datasetId && state.currentItemId) {
-        await client.draftsDiscard(state.datasetId, state.currentItemId, current?.draft && (current.draft as { draft_id?: string }).draft_id);
       }
-      setDirtyNavigation(null);
-      await openItem(pending.itemId, pending.carriedRoi, true);
+      if (pending.kind === "dataset") {
+        setDirtyNavigation(null);
+        await selectDataset(action === "discard");
+      } else {
+        if (action === "discard") await discardDraft();
+        setDirtyNavigation(null);
+        await openItem(pending.itemId, pending.carriedRoi, true);
+      }
     } catch (error) {
       setUiError(operatorMessage(error));
+    } finally {
+      resolvingNavigationRef.current = false;
+      setResolvingNavigation(false);
     }
   }
 
-  function acceptCurrent(advance = false) {
+  function persistCurrent(action: "accept" | "review", advance = false) {
     const ready = useViewStore.getState().snapshot;
-    if (!ready?.controls.accept) return;
-    void (async () => {
-      const grant = await ensureOutputGrant();
-      if (!grant) return;
-      const current = useViewStore.getState().snapshot;
-      if (!current?.controls.accept || current.protocol_session_id !== ready.protocol_session_id) return;
-      const acknowledgements = (current.warnings || []).map((warning) => warning.code);
-      const fit = useViewStore.getState().dinoPrototype;
-      if (fit) setComputePhase("fitting-dino");
+    const control = action === "accept" ? "accept" : "needs_review";
+    if (!ready?.controls[control] || savingMaskRef.current || folderActionRef.current || resolvingNavigationRef.current) return;
+    savingMaskRef.current = true;
+    setSavingMask(true);
+    const run = async () => {
       try {
-        await withSnap((session) =>
-          client.sessionsAccept(
-            session.protocol_session_id,
-            session.revision,
-            acknowledgements,
-            grant,
-            fit,
-          ),
+        const grant = await ensureOutputGrant();
+        if (!grant) return false;
+        const current = useViewStore.getState().snapshot;
+        if (!current?.controls[control] || current.protocol_session_id !== ready.protocol_session_id) return false;
+        const fit = action === "accept" && useViewStore.getState().dinoPrototype;
+        if (fit) setComputePhase("fitting-dino");
+        await withSnap((session) => action === "accept"
+          ? client.sessionsAccept(
+              session.protocol_session_id,
+              session.revision,
+              (session.warnings || []).map((warning) => warning.code),
+              grant,
+              fit,
+            )
+          : client.sessionsNeedsReview(session.protocol_session_id, session.revision, "needs review", grant),
         );
         const saved = useViewStore.getState().snapshot;
+        const accepted = action === "accept";
         if (
           saved?.protocol_session_id !== current.protocol_session_id ||
-          saved.workflow_state !== "ACCEPTED" ||
-          saved.persist?.kind !== "accepted" ||
-          saved.persist.training_eligible !== true
-        ) {
-          return;
-        }
+          saved.workflow_state !== (accepted ? "ACCEPTED" : "NEEDS_REVIEW") ||
+          saved.persist?.kind !== (accepted ? "accepted" : "needs_review") ||
+          saved.persist.training_eligible !== accepted
+        ) return false;
         await refreshDatasetWorkStatus(useViewStore.getState().datasetId);
         const folder = useViewStore.getState().outputDisplayName;
-        setSaveNote(folder ? `已儲存到 ${folder}` : "已儲存遮罩。");
-        if (advance) openNextItem();
+        setSaveNote(accepted
+          ? folder ? `已儲存到 ${folder}` : "已儲存遮罩。"
+          : "待複核資料已儲存，未納入訓練。");
+        return true;
       } finally {
+        savingMaskRef.current = false;
+        setSavingMask(false);
         setComputePhase("idle");
       }
-    })();
+    };
+    void run().then((saved) => {
+      if (saved && advance) void openNextItem();
+    }).catch((error) => setUiError(operatorMessage(error)));
+  }
+
+  function acceptCurrent(advance = false) {
+    persistCurrent("accept", advance);
   }
 
   function needsReviewCurrent() {
-    const ready = useViewStore.getState().snapshot;
-    if (!ready?.controls.needs_review) return;
-    void (async () => {
-      const grant = await ensureOutputGrant();
-      if (!grant) return;
-      const current = useViewStore.getState().snapshot;
-      if (!current?.controls.needs_review || current.protocol_session_id !== ready.protocol_session_id) return;
-      await withSnap((session) =>
-        client.sessionsNeedsReview(
-          session.protocol_session_id,
-          session.revision,
-          "needs review",
-          grant,
-        ),
-      );
-      const reviewed = useViewStore.getState().snapshot;
-      if (
-        reviewed?.protocol_session_id === current.protocol_session_id &&
-        reviewed.workflow_state === "NEEDS_REVIEW" &&
-        reviewed.persist?.kind === "needs_review" &&
-        reviewed.persist.training_eligible === false
-      ) {
-        await refreshDatasetWorkStatus(useViewStore.getState().datasetId);
-        setSaveNote("待複核資料已儲存，未納入訓練。");
-      }
-    })();
+    persistCurrent("review");
   }
 
   function previewLabelMe() {
@@ -832,6 +917,10 @@ function Workspace({ client }: { client: HostClient }) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const target = e.target;
+      if (e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey ||
+        dirtyNavigation || folderActionRef.current || savingMaskRef.current ||
+        (target instanceof Element && target.closest('input, textarea, select, button, [contenteditable="true"]'))) return;
       const snap = useViewStore.getState().snapshot;
       if (!snap) return;
       if (e.key === "1" || e.key === "2" || e.key === "3") {
@@ -846,8 +935,6 @@ function Workspace({ client }: { client: HostClient }) {
         setTool("brush");
       } else if (e.key.toLowerCase() === "e" && snap.controls.local_edit) {
         setTool("erase");
-      } else if (e.key.toLowerCase() === "h") {
-        setTool("pan");
       } else if (e.key === "[" && snap.controls.local_edit) {
         void withSnap((current) =>
           client.sessionsEdit(current.protocol_session_id, current.revision, "shrink"),
@@ -875,21 +962,23 @@ function Workspace({ client }: { client: HostClient }) {
       } else if (e.key === "Enter") {
         e.preventDefault();
         if (snap.controls.accept) acceptCurrent(true);
-        else if (snap.controls.next) openNextItem();
+        else if (snap.controls.next || reopenedMaskStatus) void openNextItem();
       } else if (e.key.toLowerCase() === "n") {
-        if (snap.controls.next) openNextItem();
+        if (snap.controls.next || reopenedMaskStatus) void openNextItem();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [client, engine, items, filteredItems, currentItemId, outputGrantId, statusFilter, itemSearch, setTool]);
+  }, [client, engine, items, filteredItems, currentItemId, outputGrantId, statusFilter, itemSearch, setTool, dirtyNavigation, reopenedMaskStatus]);
 
   const displayedError = uiError ?? snapshot?.last_error ?? null;
   const workflow = snapshot?.workflow_state ?? "NONE";
   const displayedCompute = computePhaseFromJob(computePhase, snapshot?.job);
   nativeAppCloseStatus.current = {
     busy:
-      openingDataset ||
+      Boolean(folderAction) ||
+      savingMask ||
+      resolvingNavigation ||
       advancingItem ||
       displayedCompute !== "idle" ||
       isNativeAppJobActive(snapshot?.job?.status),
@@ -946,8 +1035,9 @@ function Workspace({ client }: { client: HostClient }) {
       data-rail-collapsed={railCollapsed ? "true" : "false"}
       data-inspector-collapsed={inspectorCollapsed ? "true" : "false"}
     >
-      <header>
-        <h1>SegVision</h1>
+      <header className="workspace-header">
+        <div className="workspace-title">
+          <h1>SegVision</h1>
         <span data-testid="engine-state" data-state={engine} className="pill">
           {engineLabel(engine)}
         </span>
@@ -959,7 +1049,7 @@ function Workspace({ client }: { client: HostClient }) {
           {backendLabel(backendName)}
         </span>
         <span data-testid="workflow-state" data-state={workflow} className="pill">
-          {workflowLabel(workflow)}
+          {reopenedMask === "accepted" ? "已儲存" : reopenedMask === "needs_review" ? "待複核" : workflowLabel(workflow)}
         </span>
         <span data-testid="revision" className="pill pill-muted">
           版次 {snapshot?.revision ?? 0}
@@ -985,21 +1075,6 @@ function Workspace({ client }: { client: HostClient }) {
         {snapshot?.timing_measurement_status === "not_comparable_clock_discontinuity" ? (
           <span data-testid="roi-timing-unavailable" className="pill timer-hot">計時不可比較</span>
         ) : null}
-        <button className="btn header-btn" data-testid="open-dataset" disabled={openingDataset} onClick={() => void openDataset()}>
-          {openingDataset ? "載入資料夾…" : "開啟圖片資料夾"}
-        </button>
-        <button className="btn header-btn" data-testid="choose-output" onClick={() => void chooseOutputFolder()}>
-          {outputGrantId ? "更改儲存資料夾" : "儲存資料夾"}
-        </button>
-        {outputDisplayName ? (
-          <span data-testid="output-grant" className="muted-line header-grant" title={outputDisplayName}>
-            儲存於 {outputDisplayName}
-          </span>
-        ) : (
-          <span data-testid="output-missing" className="muted-line header-grant">
-            儲存時再選資料夾
-          </span>
-        )}
         <div className="header-right">
           {roiNote ? (
             <span data-testid="roi-reuse-status" className="note-chip">
@@ -1046,22 +1121,57 @@ function Workspace({ client }: { client: HostClient }) {
           >
             重新啟動 MobileSAM 引擎
           </button>
-          {displayedError ? (
-            <output data-testid="operation-error" role="alert">
-              {displayedError}
-            </output>
-          ) : null}
         </div>
+        </div>
+        <div className="workspace-folders" role="group" aria-label="工作資料夾">
+          <div className="workspace-folder">
+            <span className="workspace-folder-label">圖片來源</span>
+            {datasetDisplayName ? <strong title={datasetDisplayName} data-testid="dataset-folder">{datasetDisplayName}</strong> : null}
+            <button
+              type="button"
+              className={datasetDisplayName ? "btn header-btn" : "btn header-btn folder-primary"}
+              data-testid="open-dataset"
+              disabled={Boolean(folderAction) || savingMask || resolvingNavigation || isNativeAppJobActive(snapshot?.job?.status)}
+              onClick={openDataset}
+            >
+              {openingDataset ? "選取圖片資料夾…" : datasetDisplayName ? "更換圖片資料夾" : "開啟圖片資料夾"}
+            </button>
+          </div>
+          <div className="workspace-folder">
+            <span className="workspace-folder-label">遮罩輸出</span>
+            {outputDisplayName ? (
+              <strong title={outputDisplayName} data-testid="output-grant">{outputDisplayName}</strong>
+            ) : (
+              <span data-testid="output-missing" className="workspace-folder-placeholder">儲存時再選資料夾</span>
+            )}
+            <button
+              type="button"
+              className="btn header-btn"
+              data-testid="choose-output"
+              disabled={Boolean(folderAction) || savingMask || resolvingNavigation}
+              onClick={() => void chooseOutputFolder()}
+            >
+              {folderAction === "output" ? "選取儲存資料夾…" : outputGrantId ? "更改儲存資料夾" : "設定儲存資料夾"}
+            </button>
+          </div>
+          {folderNotice ? <span className="workspace-notice" role="status">{folderNotice}</span> : null}
+        </div>
+        {displayedError ? (
+          <output data-testid="operation-error" role="alert" className="workspace-error">{displayedError}</output>
+        ) : null}
       </header>
       {dirtyNavigation ? (
-        <div className="modal-backdrop" data-testid="dirty-navigation-dialog" role="dialog" aria-modal="true">
+        <div className="modal-backdrop" data-testid="dirty-navigation-dialog" role="dialog" aria-modal="true" aria-labelledby="dirty-navigation-title"
+          onKeyDown={(event) => {
+            if (event.key === "Escape") void resolveDirtyNavigation("cancel");
+          }}>
           <div className="modal-card">
-            <strong>目前有尚未完成的草稿</strong>
-            <p>切換前請選擇儲存草稿、捨棄，或取消。</p>
+            <strong id="dirty-navigation-title">目前有尚未完成的草稿</strong>
+            <p>{dirtyNavigation.kind === "dataset" ? "更換圖片資料夾前，請先處理目前的草稿。" : "切換圖片前，請先處理目前的草稿。"}</p>
             <div className="edit-row">
-              <button type="button" className="btn accept" data-testid="dirty-save" onClick={() => void resolveDirtyNavigation("save")}>先儲存草稿</button>
-              <button type="button" className="btn review" data-testid="dirty-discard" onClick={() => void resolveDirtyNavigation("discard")}>捨棄</button>
-              <button type="button" className="btn" data-testid="dirty-cancel" onClick={() => void resolveDirtyNavigation("cancel")}>取消</button>
+              <button type="button" className="btn accept" data-testid="dirty-save" disabled={resolvingNavigation} onClick={() => void resolveDirtyNavigation("save")}>先儲存草稿</button>
+              <button type="button" className="btn review" data-testid="dirty-discard" disabled={resolvingNavigation} onClick={() => void resolveDirtyNavigation("discard")}>捨棄</button>
+              <button type="button" className="btn" data-testid="dirty-cancel" disabled={resolvingNavigation} autoFocus onClick={() => void resolveDirtyNavigation("cancel")}>取消</button>
             </div>
           </div>
         </div>
@@ -1071,6 +1181,8 @@ function Workspace({ client }: { client: HostClient }) {
           type="button"
           className="collapse-strip"
           data-testid="toggle-rail"
+          aria-label={railCollapsed ? "展開影像清單" : "收合影像清單"}
+          aria-expanded={!railCollapsed}
           onClick={() => setRailCollapsed(!railCollapsed)}
         >
           {railCollapsed ? "影像" : "收合"}
@@ -1082,10 +1194,11 @@ function Workspace({ client }: { client: HostClient }) {
             data-testid="item-search"
             className="item-search"
             value={itemSearch}
+            aria-label="搜尋已載入影像"
             placeholder="搜尋已載入影像"
             onChange={(event) => setItemSearch(event.target.value)}
           />
-          <select data-testid="status-filter" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>
+          <select data-testid="status-filter" aria-label="依標註狀態篩選" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>
             <option value="all">全部</option>
             <option value="unstarted">未開始</option>
             <option value="draft">草稿</option>
@@ -1114,8 +1227,8 @@ function Workspace({ client }: { client: HostClient }) {
                   onClick={() => void openItem(item.item_id)}
                 >
                   <span>{itemLabel(item)}</span>
-                  <span data-testid={`item-status-${item.item_id}`} className="item-status">
-                    {item.status ?? "unstarted"}
+                  <span data-testid={`item-status-${item.item_id}`} data-status={item.status ?? "unstarted"} className="item-status">
+                    {itemStatusLabel[item.status ?? "unstarted"]}
                   </span>
                 </button>
               </li>
@@ -1180,8 +1293,8 @@ function Workspace({ client }: { client: HostClient }) {
         </div>
         </div>
       </aside>
-      <main>
-        <div className="viewer-shell">
+      <main className="workspace-main">
+        <div className="viewer-shell" ref={viewerShell}>
         <AnnotationCanvas
           imageUrl={imageUrl}
           maskUrl={maskUrl}
@@ -1189,7 +1302,7 @@ function Workspace({ client }: { client: HostClient }) {
           lockedBackgroundUrl={lockedBackgroundUrl}
           onAssetError={showAssetError}
           computePhase={displayedCompute}
-          statusText={regionStatus({
+          statusText={(displayedCompute === "idle" ? reopenedMaskStatus : null) ?? regionStatus({
             hasImage: Boolean(imageUrl),
             workflow,
             dinoOn: dinoPrototype,
@@ -1215,8 +1328,10 @@ function Workspace({ client }: { client: HostClient }) {
               ),
             )
               .then(() => {
-                const locked = useViewStore.getState().snapshot;
-                frameLockedRoi(locked?.user_roi_full);
+                const latest = useViewStore.getState();
+                const locked = latest.snapshot;
+                if (!locked || locked.protocol_session_id !== current.protocol_session_id || locked.revision <= current.revision) return;
+                if (latest.viewIntent !== "free") frameLockedRoi(locked.user_roi_full);
                 setRoiNote(null);
                 if (
                   locked &&
@@ -1309,9 +1424,9 @@ function Workspace({ client }: { client: HostClient }) {
             {items.length === 0 ? (
               <>
                 <p>開啟圖片資料夾開始標註</p>
-                <p className="empty-sub">選好圖片資料夾後，在缺陷周圍點兩個角建立黃框。儲存資料夾可等到按儲存再選。</p>
-                <button type="button" className="btn accept save-bar-accept" onClick={() => void openDataset()}>
-                  開啟圖片資料夾
+                <p className="empty-sub">{datasetDisplayName ? "這個資料夾沒有可標註的圖片，請更換資料夾。" : "選好圖片資料夾後，拖曳圈住缺陷。可先放大影像再畫框。"}</p>
+                <button type="button" className="btn accept save-bar-accept" disabled={Boolean(folderAction)} onClick={openDataset}>
+                  {datasetDisplayName ? "更換圖片資料夾" : "開啟圖片資料夾"}
                 </button>
               </>
             ) : (
@@ -1319,19 +1434,21 @@ function Workspace({ client }: { client: HostClient }) {
             )}
           </div>
         ) : null}
+        </div>
         {snapshot?.controls.accept && engine === "ready" ? (
-          <div className="save-bar" data-testid="save-bar">
+          <div className="save-bar" data-testid="save-bar" aria-busy={savingMask}>
             <div className="save-bar-copy">
-              <strong>儲存這個遮罩</strong>
+              <strong>{savingMask ? "正在儲存遮罩…" : "儲存這個遮罩"}</strong>
               <p>
                 {outputDisplayName
-                  ? `會寫入 ${outputDisplayName}。空白鍵只儲存，Enter 儲存並下一張。`
-                  : "點儲存後會先選資料夾，再寫入 PNG。空白鍵只儲存，Enter 儲存並下一張。"}
+                  ? `會寫入 ${outputDisplayName}。`
+                  : "點儲存後會先選資料夾，再寫入 PNG。"}
               </p>
             </div>
             <button
               type="button"
               data-testid="save-bar-accept"
+              disabled={savingMask || Boolean(folderAction)}
               className="btn accept save-bar-accept"
               onClick={() => acceptCurrent(false)}
             >
@@ -1340,6 +1457,7 @@ function Workspace({ client }: { client: HostClient }) {
             <button
               type="button"
               data-testid="save-and-next"
+              disabled={savingMask || Boolean(folderAction)}
               className="btn header-btn"
               onClick={() => acceptCurrent(true)}
             >
@@ -1350,7 +1468,7 @@ function Workspace({ client }: { client: HostClient }) {
               data-testid="save-bar-review"
               className="btn review"
               title="遮罩不確定時用，不會當成已完成標註"
-              disabled={!snapshot.controls.needs_review}
+              disabled={!snapshot.controls.needs_review || savingMask || Boolean(folderAction)}
               onClick={needsReviewCurrent}
             >
               待覆核
@@ -1390,13 +1508,14 @@ function Workspace({ client }: { client: HostClient }) {
             </button>
           </div>
         ) : null}
-        </div>
       </main>
       <section className="inspector">
         <button
           type="button"
           className="collapse-strip"
           data-testid="toggle-inspector"
+          aria-label={inspectorCollapsed ? "展開遮罩檢查" : "收合遮罩檢查"}
+          aria-expanded={!inspectorCollapsed}
           onClick={() => setInspectorCollapsed(!inspectorCollapsed)}
         >
           {inspectorCollapsed ? "檢查" : "收合"}
@@ -1405,12 +1524,16 @@ function Workspace({ client }: { client: HostClient }) {
         <div>
           <div className="section-label">這個框裡的選項</div>
           <div data-testid="candidate-cards" className="candidate-stack">
-            {(snapshot?.candidates ?? []).length === 0 ? (
-              <ol className="workflow-steps" data-testid="region-empty">
-                <li>在缺陷周圍點兩個角建立黃框</li>
-                <li>這裡最多出現 3 個遮罩選項</li>
-                <li>點最貼合的一個，再儲存遮罩</li>
-              </ol>
+            {displayedCompute !== "idle" ? (
+              <p className="candidate-message" role="status">正在計算遮罩，請稍候。</p>
+            ) : (snapshot?.candidates ?? []).length === 0 ? (
+              reopenedMaskStatus ? <p className="candidate-message" role="status">{reopenedMaskStatus}</p> : (
+                <ol className="workflow-steps" data-testid="region-empty">
+                  <li>在缺陷周圍拖曳或點兩個角建立黃框</li>
+                  <li>這裡最多出現 3 個遮罩選項</li>
+                  <li>點最貼合的一個，再儲存遮罩</li>
+                </ol>
+              )
             ) : null}
             {(snapshot?.candidates ?? []).map((c, i) => (
               <CandidateCard
@@ -1419,8 +1542,9 @@ function Workspace({ client }: { client: HostClient }) {
                 index={i + 1}
                 candidate={c}
                 selected={c.candidate_id === snapshot?.selected_candidate_id}
-                onSelect={() => {
+                onSelect={(fromPointer) => {
                   if (!snapshot) return;
+                  if (fromPointer) viewerShell.current?.querySelector<HTMLCanvasElement>("[data-testid='annotation-canvas']")?.focus({ preventScroll: true });
                   void withSnap((current) =>
                     client.sessionsSelect(current.protocol_session_id, current.revision, c.candidate_id),
                   );
@@ -1821,7 +1945,7 @@ function Workspace({ client }: { client: HostClient }) {
           <div className="section-label">儲存</div>
           <p className="commit-hint" data-testid="save-hint">
             {!snapshot?.controls.accept
-              ? "先畫框，再點選項 1/2/3。影像上會出現儲存按鈕。"
+              ? "先畫框，再選擇遮罩。儲存按鈕會出現在畫布下方。"
               : outputDisplayName
                 ? `儲存會把 PNG 寫入 ${outputDisplayName}。`
                 : "點儲存後會跳出資料夾視窗，PNG 寫進那個資料夾。"}
@@ -1852,19 +1976,19 @@ function Workspace({ client }: { client: HostClient }) {
           <button
             data-testid="next-image"
             className="btn"
-            disabled={!snapshot?.controls.next || advancingItem}
-            title={!snapshot?.controls.next ? "先儲存或待覆核" : undefined}
+            disabled={(!snapshot?.controls.next && !reopenedMaskStatus) || advancingItem}
+            title={!snapshot?.controls.next && !reopenedMaskStatus ? "先儲存或待覆核" : undefined}
             onClick={openNextItem}
           >
             下一張
           </button>
-          {!snapshot?.controls.next && snapshot ? (
+          {!snapshot?.controls.next && !reopenedMaskStatus && snapshot ? (
             <p className="commit-hint" data-testid="next-blocked-reason">
               儲存或待覆核之後才能下一張。
             </p>
           ) : null}
           <p className="kbd-legend" data-testid="kbd-legend">
-            點兩角建框 · 滾輪縮放 · Alt 拖移 · 1–3 選項 · 空白鍵儲存 · Enter 儲存並下一張 · Z 復原 · O 隱藏切割 · N 下一張
+            畫布快捷鍵　1–3 比較遮罩 · 空白鍵儲存 · Enter 儲存並下一張 · Z 復原 · O 隱藏切割 · N 下一張
           </p>
         </div>
         </div>

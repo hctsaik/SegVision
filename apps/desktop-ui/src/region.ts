@@ -129,13 +129,13 @@ export function regionStatus(input: {
     return "粉紅＝切割結果 · 黃框＝搜尋範圍。按 1–3 比較。空白鍵儲存。";
   }
   if (input.workflow === "IMAGE_OPEN" && input.prototype?.abstained) {
-    return "沒找到相似區域。請在缺陷周圍點兩個角建立黃框。";
+    return "沒找到相似區域。請在缺陷周圍拖曳或點兩個角建立黃框。";
   }
   if (!input.hasImage) {
-    return "請開啟圖片資料夾，然後在缺陷周圍點兩個角建立黃框。";
+    return "請開啟圖片資料夾，然後拖曳或點兩個角建立黃框。";
   }
   if (input.workflow === "IMAGE_OPEN" || !input.hasRoi) {
-    return "在缺陷周圍點兩個角建立黃框。遮罩只會在這個框裡計算。";
+    return "在缺陷周圍拖曳或點兩個角建立黃框。遮罩在框內計算。";
   }
   if (input.workflow === "PROPOSING" || input.workflow === "REFINE_PENDING") {
     return "正在黃框內尋找最多 3 個遮罩…";

@@ -147,7 +147,7 @@ describe("two-point SAM ROI input", () => {
     useViewStore.setState({ snapshot: null, tool: "roi" });
   });
 
-  it("uses two taps for SAM ROI instead of a drag", async () => {
+  it("commits SAM ROI from two taps or a reverse drag at high zoom", async () => {
     class TestImage extends EventTarget {
       naturalWidth = 32;
       naturalHeight = 24;
@@ -213,6 +213,18 @@ describe("two-point SAM ROI input", () => {
     expect(onRoi).toHaveBeenCalledWith([4, 5, 19, 16]);
     expect(screen.queryByTestId("two-point-corner-1")).not.toBeInTheDocument();
     expect(screen.queryByTestId("two-point-corner-2")).not.toBeInTheDocument();
+
+    act(() => useViewStore.getState().setViewport({ zoom: 4, panX: -16, panY: -8, dpr: 2 }));
+    await act(async () => {
+      pointer("pointerdown", 30, 22);
+      pointer("pointermove", 6, 10);
+    });
+    expect(onRoi).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("two-point-box-instruction")).toHaveTextContent("7 × 4 px");
+
+    await act(async () => pointer("pointerup", 6, 10));
+    expect(onRoi).toHaveBeenCalledTimes(2);
+    expect(onRoi).toHaveBeenLastCalledWith([5, 4, 12, 8]);
   });
 });
 

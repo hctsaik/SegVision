@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import threading
 import time
 import os
@@ -11,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import wraps
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -25,7 +27,8 @@ from segvision.adapters.labelme import (
 from segvision.adapters.png_sidecar import AcceptedStore, ReviewStore, _storage_key
 from segvision.application.qa import analyze_mask
 from segvision.core.api import AnnotationSession, SegVisionEngine
-from segvision.core.geometry import reconstruct_full_mask
+from segvision.core.errors import PersistenceError
+from segvision.core.geometry import CropContext, reconstruct_full_mask, validate_roi
 from segvision.core.recipe import CVRecipe
 from segvision.gui.controller import AnnotationController, WorkflowState
 from segvision.prototype import PrototypeStore
@@ -64,6 +67,7 @@ class DesktopSession:
     last_error: str | None = None
     closed: bool = False
     output_root: str | None = None
+    saved_annotation: tuple[str, np.ndarray | None] | None = None
     prototype_status: dict[str, Any] | None = None
     mutation_lock: Any = field(default_factory=threading.Lock, repr=False, compare=False)
 
@@ -366,7 +370,8 @@ class DesktopApplication:
         return {"items": items, "next_cursor": None if nxt is None else str(nxt)}
 
     def create_session(
-        self, *, dataset_id: str, item_id: str, request_id: str, prototype_match: bool = False
+        self, *, dataset_id: str, item_id: str, request_id: str, prototype_match: bool = False,
+        output_root: str | None = None,
     ) -> dict[str, Any]:
         cached = self._idempotency.get(("create", request_id))
         if cached is not None:
@@ -377,24 +382,59 @@ class DesktopApplication:
         item = next((i for i in ds.items if i.item_id == item_id), None)
         if item is None:
             raise ProtocolError("not_found", "item not found")
-        status = next(record for record in self.work_status(dataset_id)["items"] if record["item_id"] == item_id)
+        status = next(record for record in self.work_status(dataset_id, output_root=output_root)["items"] if record["item_id"] == item_id)
         if status["status"] == "conflict-or-corrupt":
             raise ProtocolError("validation_failed", "既有標註資料損壞或衝突；請先備份並修復後重試。")
         image = read_item_image(item)
         sid = uuid.uuid4().hex
         sess = DesktopSession(sid, dataset_id, item, image, item.class_id)
-        self._sessions[sid] = sess
-        if status["status"] == "draft":
+        if status["draft"] and status["status"] != "needs-review":
             # A fresh session must advertise the existing checkpoint before
             # prototype matching or editing can write another draft.
             sess.persist["draft"] = {"state": "available", "dirty": False, "resumable": True}
-        if prototype_match and status["status"] != "draft":
+        elif output_root and status["status"] in {"accepted", "needs-review"}:
+            sess.saved_annotation = self._load_saved_annotation(sess, output_root)
+        self._sessions[sid] = sess
+        if prototype_match and not sess.persist and sess.saved_annotation is None:
             snap = self._match_prototype_and_maybe_lock(sess, request_id)
         else:
             snap = self.snapshot(sid)
         self._remember(sid, request_id, snap)
         self._idempotency[("create", request_id)] = snap
         return snap
+
+    def _load_saved_annotation(self, sess: DesktopSession, output_root: str) -> tuple[str, np.ndarray | None] | None:
+        source_sha = hashlib.sha256(np.ascontiguousarray(sess.image).tobytes()).hexdigest()
+        shape = sess.image.shape[:2]
+        try:
+            accepted = AcceptedStore(output_root, read_only=True)
+            pair = accepted.load_for_image(sess.item.image_id)
+            if pair is not None:
+                metadata = pair.sidecar["image"]
+                if metadata["source_sha256"] != source_sha or (metadata["height"], metadata["width"]) != shape:
+                    raise PersistenceError("saved source image does not match")
+                mask = accepted.load_mask(pair)
+                if mask.shape != shape:
+                    raise PersistenceError("saved mask shape does not match source")
+                return "accepted", mask
+
+            review = ReviewStore(output_root, read_only=True)
+            side = review.load_for_review(sess.item.image_id)
+            if side is None:
+                return None
+            if side["source_sha256"] != source_sha:
+                raise PersistenceError("saved source image does not match")
+            draft = review.load_review_mask(side)
+            if draft is None:
+                return "needs_review", None
+            roi = validate_roi(side["user_roi_full"], shape)
+            crop = validate_roi(side["crop_rect_full"], shape)
+            if not (crop[0] <= roi[0] < roi[2] <= crop[2] and crop[1] <= roi[1] < roi[3] <= crop[3]):
+                raise PersistenceError("saved review ROI falls outside its crop")
+            context = CropContext(*shape, roi, crop)
+            return "needs_review", reconstruct_full_mask(draft, context)
+        except (OSError, ValueError, PersistenceError) as exc:
+            raise ProtocolError("validation_failed", "已儲存的標註與原圖不符或已損壞；請確認原圖與儲存資料夾。") from exc
 
     def get_session(self, session_id: str) -> DesktopSession:
         sess = self._sessions.get(session_id)
@@ -465,6 +505,12 @@ class DesktopApplication:
                 )
                 for warning in c.warnings:
                     warnings_by_code.setdefault(warning.code, warning.to_dict())
+        persist = {key: value for key, value in sess.persist.items() if key != "path"}
+        if core is None and sess.saved_annotation is not None:
+            kind, saved_mask = sess.saved_annotation
+            persist = {"kind": kind, "training_eligible": kind == "accepted"}
+            if saved_mask is not None:
+                mask_token = self.assets.put_mask(saved_mask, session_id=session_id, revision=revision)
         controls = (
             controller.controls
             if controller is not None
@@ -509,7 +555,7 @@ class DesktopApplication:
                 if core is not None and core._timing_measurement_status == "comparable" and first_locked is not None
                 else None
             ),
-            "persist": {key: value for key, value in sess.persist.items() if key != "path"},
+            "persist": persist,
             "controls": controls,
             "last_error": sess.last_error,
             "prototype": sess.prototype_status,
@@ -607,6 +653,7 @@ class DesktopApplication:
                 core, accepted_store=accepted, review_store=review, actor=self.actor
             )
             sess.core = core
+            sess.saved_annotation = None
             sess.controller = controller
             sess.class_id = class_id
             sess.recipe_id = recipe_id
@@ -1307,11 +1354,11 @@ class DesktopApplication:
         accepted_roots = [ds.root / "accepted"]
         configured_output = self._output_roots.get(dataset_id)
         if configured_output:
-            accepted_roots.insert(0, __import__("pathlib").Path(configured_output))
+            accepted_roots.insert(0, Path(configured_output))
         for accepted_root in accepted_roots:
             if not accepted_root.is_dir():
                 continue
-            accepted_store = AcceptedStore(accepted_root)
+            accepted_store = AcceptedStore(accepted_root, read_only=True)
             valid_pairs = accepted_store.load()
             valid_sidecars: set[str] = set()
             for pair in valid_pairs:
@@ -1325,7 +1372,7 @@ class DesktopApplication:
                 image_id = expected_names.get(sidecar_path.name)
                 if image_id and sidecar_path.name not in valid_sidecars:
                     corrupt_ids.add(image_id)
-            review_store = ReviewStore(accepted_root)
+            review_store = ReviewStore(accepted_root, read_only=True)
             for sidecar in review_store.review_root.glob("*.json"):
                 image_id = expected_names.get(sidecar.name)
                 if image_id:

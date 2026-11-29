@@ -65,7 +65,7 @@ export type Snapshot = {
       parameters?: Record<string, unknown>;
     }>;
   };
-  draft?: { state?: string; dirty?: boolean; resumable?: boolean; error?: string | null };
+  draft?: { draft_id?: string; state?: string; dirty?: boolean; resumable?: boolean; error?: string | null };
   qa?: { schema_version?: number; issues?: Array<{ code: string; severity: string; message: string; bbox?: number[] }>; blocking?: boolean };
 };
 
@@ -245,27 +245,47 @@ async function sidecarJson<T>(
   return json as T;
 }
 
-export function createE2EHost(baseUrl: string, secret: string, datasetPath: string, outputPath: string): HostClient {
-  const headers = {
-    "X-SegVision-Launch-Secret": secret,
-    "X-SegVision-Protocol-Version": PROTOCOL_VERSION,
-    "X-SegVision-Host-Proxy": "1",
-    "X-SegVision-Resolved-Path": encodeHostPathHeader(datasetPath),
-    "X-SegVision-Output-Path": encodeHostPathHeader(outputPath),
-    "Content-Type": "application/json",
-  };
+type HttpFolderAccess =
+  | { datasetPath: string; outputPath: string }
+  | { pickFolder: HostClient["pickerOpenFolder"]; outputGrant: () => string | undefined };
+
+function createHttpHost(baseUrl: string, secret: string, folders: HttpFolderAccess): HostClient {
+  function headers(path: string): Record<string, string> {
+    const values: Record<string, string> = {
+      "X-SegVision-Launch-Secret": secret,
+      "X-SegVision-Protocol-Version": PROTOCOL_VERSION,
+      "X-SegVision-Host-Proxy": "1",
+      "Content-Type": "application/json",
+    };
+    if ("outputGrant" in folders) {
+      const grant = folders.outputGrant();
+      if (grant && !path.startsWith("/v1/assets/") && path !== "/v1/health") {
+        values["X-SegVision-Output-Grant"] = grant;
+      }
+    } else {
+      values["X-SegVision-Resolved-Path"] = encodeHostPathHeader(folders.datasetPath);
+      values["X-SegVision-Output-Path"] = encodeHostPathHeader(folders.outputPath);
+    }
+    return values;
+  }
+  function outputSelection(grantId?: string | null) {
+    return "outputGrant" in folders
+      ? { output_grant_id: grantId || undefined }
+      : { output_root: folders.outputPath || undefined };
+  }
   async function post<T>(path: string, body: Record<string, unknown>): Promise<T> {
     return sidecarJson<T>(`${baseUrl}${path}`, {
       method: "POST",
-      headers,
+      headers: headers(path),
       body: JSON.stringify({ protocol_version: PROTOCOL_VERSION, request_id: rid(), ...body }),
     });
   }
   async function get<T>(path: string): Promise<T> {
-    return sidecarJson<T>(`${baseUrl}${path}`, { headers });
+    return sidecarJson<T>(`${baseUrl}${path}`, { headers: headers(path) });
   }
   async function loadAsset(token: string): Promise<LoadedAsset> {
-    const res = await fetch(`${baseUrl}/v1/assets/${encodeURIComponent(token)}`, { headers });
+    const path = `/v1/assets/${encodeURIComponent(token)}`;
+    const res = await fetch(`${baseUrl}${path}`, { headers: headers(path) });
     if (!res.ok) {
       let code = "asset_load_failed";
       try {
@@ -281,7 +301,9 @@ export function createE2EHost(baseUrl: string, secret: string, datasetPath: stri
   return {
     engineHealth: () => get("/v1/health"),
     engineRestart: () => post("/v1/engine/restart", {}),
-    pickerOpenFolder: async (kind) => ({ grant_id: `e2e-${kind}`, display_name: `e2e-${kind}` }),
+    pickerOpenFolder: "pickFolder" in folders
+      ? folders.pickFolder
+      : async (kind) => ({ grant_id: `e2e-${kind}`, display_name: `e2e-${kind}` }),
     datasetsOpen: (grantId) => post("/v1/datasets/open", { grant_id: grantId, base_revision: 0 }),
     datasetsListItems: (datasetId, cursor) =>
       get(`/v1/datasets/${datasetId}/items${cursor == null ? "" : `?cursor=${encodeURIComponent(cursor)}`}`),
@@ -364,24 +386,28 @@ export function createE2EHost(baseUrl: string, secret: string, datasetPath: stri
       }),
     sessionsExpandRoi: (sessionId, base) =>
       post(`/v1/sessions/${sessionId}/expand-roi`, { base_revision: base }),
-    sessionsAccept: (sessionId, base, acks, _outputGrantId, fitPrototype = false) =>
+    sessionsAccept: (sessionId, base, acks, outputGrantId, fitPrototype = false) =>
       post(`/v1/sessions/${sessionId}/accept`, {
         base_revision: base,
         acknowledge_warnings: acks,
         fit_prototype: fitPrototype,
-        output_root: outputPath || undefined,
+        ...outputSelection(outputGrantId),
       }),
-    sessionsNeedsReview: (sessionId, base, reason, _outputGrantId) =>
+    sessionsNeedsReview: (sessionId, base, reason, outputGrantId) =>
       post(`/v1/sessions/${sessionId}/needs-review`, {
         base_revision: base,
         reason,
-        output_root: outputPath || undefined,
+        ...outputSelection(outputGrantId),
       }),
     sessionsClose: (sessionId, base) => post(`/v1/sessions/${sessionId}/close`, { base_revision: base }),
     jobsCancel: (sessionId, jobId) =>
       post(`/v1/jobs/${jobId}/cancel`, { session_id: sessionId, job_id: jobId }),
     loadAsset,
   };
+}
+
+export function createE2EHost(baseUrl: string, secret: string, datasetPath: string, outputPath: string): HostClient {
+  return createHttpHost(baseUrl, secret, { datasetPath, outputPath });
 }
 
 export function createTauriHost(): HostClient {
@@ -528,6 +554,8 @@ type CimHostBridge = {
   chooseFile?: (options: { properties?: string[] }) => Promise<{
     canceled?: boolean;
     paths?: string[];
+    grant_id?: string;
+    display_name?: string;
   }>;
 };
 
@@ -547,32 +575,21 @@ function folderDisplayName(path: string): string {
 }
 
 export async function pickDirectoryViaCimShell(title = "開啟資料夾"): Promise<string> {
-  const errors: string[] = [];
-  try {
-    const picked = await tauriInvokeRaw("plugin:dialog|open", {
-      directory: true,
-      multiple: false,
-      title,
-    });
-    const path = Array.isArray(picked) ? picked[0] : picked;
-    if (typeof path === "string" && path) return path;
-  } catch (error) {
-    errors.push(error instanceof Error ? error.message : String(error));
-  }
+  const cancelled = JSON.stringify({ code: "grant_invalid", message: "folder access was cancelled" });
   const cim = (window as unknown as { cimHost?: CimHostBridge }).cimHost;
   if (cim?.chooseFile) {
-    try {
-      const result = await cim.chooseFile({ properties: ["openDirectory"] });
-      if (!result.canceled && result.paths?.[0]) return result.paths[0];
-      throw JSON.stringify({ code: "grant_invalid", message: "folder access was cancelled" });
-    } catch (error) {
-      errors.push(error instanceof Error ? error.message : String(error));
-    }
+    const result = await cim.chooseFile({ properties: ["openDirectory"] });
+    if (!result.canceled && result.paths?.[0]) return result.paths[0];
+    throw cancelled;
   }
-  throw JSON.stringify({
-    code: "grant_invalid",
-    message: errors[0] || "folder picker is unavailable",
+  const picked = await tauriInvokeRaw("plugin:dialog|open", {
+    directory: true,
+    multiple: false,
+    title,
   });
+  const path = Array.isArray(picked) ? picked[0] : picked;
+  if (typeof path === "string" && path) return path;
+  throw cancelled;
 }
 
 export function createCimShellHost(baseUrl: string, secret: string): HostClient {
@@ -637,7 +654,19 @@ export function createCimShellHost(baseUrl: string, secret: string): HostClient 
  * the host, while folder selection is provided by window.cimHost.chooseFile.
  */
 export function createNativeAppHost(secret: string): HostClient {
-  return createCimShellHost(window.location.origin, secret);
+  let outputGrant: string | undefined;
+  return createHttpHost(window.location.origin, secret, {
+    outputGrant: () => outputGrant,
+    pickFolder: async (kind) => {
+      const cim = (window as unknown as { cimHost?: CimHostBridge }).cimHost;
+      if (!cim?.chooseFile) throw new Error("無法開啟 NativeApp 資料夾選擇器。");
+      const result = await cim.chooseFile({ properties: ["openDirectory"] });
+      if (result.canceled) throw new Error("folder access was cancelled");
+      if (!result.grant_id) throw new Error("NativeApp 未提供資料夾授權，請重新開啟應用程式。");
+      if (kind === "output") outputGrant = result.grant_id;
+      return { grant_id: result.grant_id, display_name: result.display_name || "已選取的資料夾" };
+    },
+  });
 }
 
 export function resolveHost(): HostClient {

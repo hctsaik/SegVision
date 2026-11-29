@@ -1,0 +1,51 @@
+.viewer .viewer-actions {
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+  gap: 6px;
+}
+
+.viewer .viewer-zoom-group {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel, #fff);
+}
+
+.viewer .viewer-zoom-group .viewer-fit {
+  min-width: 28px;
+  min-height: 28px;
+  border-color: transparent;
+  background: transparent;
+}
+
+.viewer .viewer-zoom-group .viewer-fit:not(:disabled):hover {
+  background: var(--surface-2, #eaf1fd);
+}
+
+.viewer .viewer-zoom-group .viewer-zoom {
+  min-width: 92px;
+  font-variant-numeric: tabular-nums;
+}
+
+.viewer-zoom-original {
+  margin-inline-start: 5px;
+  color: var(--text-muted);
+  font: 500 11px/1 var(--font-ui);
+}
+
+.viewer-navigation-hint {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.viewer-stage canvas[data-testid="annotation-canvas"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -3px;
+}

@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from segvision.adapters.png_sidecar import is_generated_mask
 from segvision.application.config import DEFAULT_PROJECT_LABELS
 from segvision.defaults import DEFAULT_CLASS_ID
 
@@ -123,13 +124,13 @@ def _discover_paths(root: Path) -> list[Path]:
 
     def add_source(path: Path) -> None:
         if _is_source_image(path):
-            paths.add(
-                _path_within(
-                    root,
-                    path,
-                    message="dataset source image escapes the granted root",
-                )
+            resolved = _path_within(
+                root,
+                path,
+                message="dataset source image escapes the granted root",
             )
+            if not is_generated_mask(resolved):
+                paths.add(resolved)
 
     for path in root.iterdir():
         add_source(path)
@@ -198,7 +199,10 @@ def open_dataset(resolved_path: str, *, grant_id: str) -> Dataset:
         )
     if not items:
         raise ProtocolError("validation_failed", "dataset contains no images")
-    dataset_id = hashlib.sha256(f"{grant_id}:{root}".encode()).hexdigest()[:16]
+    # A Host grant is a short-lived access capability, not the identity of the
+    # folder. Reauthorizing the same canonical root must keep the same dataset
+    # namespace so saved drafts remain discoverable after a picker is reopened.
+    dataset_id = hashlib.sha256(f"segvision-dataset:{root}".encode("utf-8")).hexdigest()[:16]
     return Dataset(dataset_id, root.name, root, class_id, items, labels)
 
 

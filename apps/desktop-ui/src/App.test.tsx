@@ -268,10 +268,10 @@ describe("App", () => {
     render(<App host={client} />);
 
     await userEvent.click(screen.getByTestId("open-dataset"));
-    expect(await screen.findByTestId("item-status-i1")).toHaveTextContent("unstarted");
+    expect(await screen.findByTestId("item-status-i1")).toHaveTextContent("未開始");
     await userEvent.click(screen.getByTestId("choose-output"));
 
-    await waitFor(() => expect(screen.getByTestId("item-status-i1")).toHaveTextContent("accepted"));
+    await waitFor(() => expect(screen.getByTestId("item-status-i1")).toHaveTextContent("已接受"));
     expect(client.datasetsWorkStatus).toHaveBeenCalledWith("d");
     expect(screen.getByTestId("work-progress")).toHaveTextContent("已接受 1");
   });
@@ -295,8 +295,8 @@ describe("App", () => {
     render(<App host={client} />);
     await userEvent.click(screen.getByTestId("open-dataset"));
     await userEvent.click(screen.getByTestId("choose-output"));
-    await waitFor(() => expect(screen.getByTestId("item-status-i2")).toHaveTextContent("conflict-or-corrupt"));
-    expect(screen.getByTestId("item-status-i1")).toHaveTextContent("unstarted");
+    await waitFor(() => expect(screen.getByTestId("item-status-i2")).toHaveTextContent("衝突或損壞"));
+    expect(screen.getByTestId("item-status-i1")).toHaveTextContent("未開始");
     expect(screen.getByTestId("work-progress")).toHaveTextContent("未解決 1");
     await userEvent.click(screen.getByText("broken.png"));
     expect(await screen.findByTestId("operation-error")).toHaveTextContent("請先備份並修復");
@@ -387,7 +387,7 @@ describe("App", () => {
     await waitFor(() => expect(screen.getByTestId("dataset-page-status")).toHaveTextContent("已載入 3 / 3"));
     expect(useViewStore.getState().items).toContainEqual(expect.objectContaining({ item_id: "i3", status: "accepted" }));
     expect(screen.getByTestId("item-list")).toHaveTextContent("third.png");
-    expect(screen.getByTestId("item-status-i3")).toHaveTextContent("accepted");
+    expect(screen.getByTestId("item-status-i3")).toHaveTextContent("已接受");
     expect(screen.queryByTestId("dataset-page-error")).toBeNull();
     expect(screen.queryByTestId("load-all-filtered-items")).toBeNull();
     expect(client.sessionsCreate).toHaveBeenCalledTimes(1);
@@ -980,7 +980,7 @@ describe("App", () => {
     expect(screen.getByTestId("next-image")).toBeDisabled();
   });
 
-  it("shows a recoverable error when dataset opening fails", async () => {
+  it("treats cancelling the dataset chooser as informational", async () => {
     useViewStore.setState({
       snapshot: null,
       uiError: null,
@@ -995,7 +995,28 @@ describe("App", () => {
     });
     render(<App host={client} />);
     await userEvent.click(screen.getByTestId("open-dataset"));
-    expect(await screen.findByRole("alert")).toHaveTextContent(/沒有選擇資料夾/);
+    expect(await screen.findByText("已取消選夾，保留目前的工作。")).toHaveAttribute("role", "status");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("preserves a dirty draft when the operator elects to discard but cancels the new folder picker", async () => {
+    const current = snap({ draft: { state: "pending", dirty: true, draft_id: "draft-1" } });
+    useViewStore.setState({
+      snapshot: current, datasetId: "d", currentItemId: "i1", items: [], uiError: null,
+      outputGrantId: "out", outputDisplayName: "output",
+    });
+    const client = host(current);
+    client.pickerOpenFolder = vi.fn(async () => { throw new Error("folder access was cancelled"); });
+    client.draftsDiscard = vi.fn(async () => ({ discarded: true }));
+    render(<App host={client} />);
+    await userEvent.click(screen.getByTestId("open-dataset"));
+    expect(screen.getByRole("dialog")).toBeVisible();
+    expect(client.pickerOpenFolder).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByTestId("dirty-discard"));
+    expect(await screen.findByText("已取消選夾，保留目前的工作。")).toBeVisible();
+    expect(client.draftsDiscard).not.toHaveBeenCalled();
+    expect(client.sessionsClose).not.toHaveBeenCalled();
+    expect(useViewStore.getState().snapshot?.draft?.dirty).toBe(true);
   });
 
   it("opens the folder picker from Accept when no grant is set", async () => {
@@ -1033,7 +1054,8 @@ describe("App", () => {
     client.sessionsAccept = vi.fn(async () => snap({ workflow_state: "ACCEPTED" }));
     render(<App host={client} />);
     await userEvent.click(screen.getByTestId("save-bar-accept"));
-    expect(await screen.findByRole("alert")).toHaveTextContent(/沒有選擇資料夾/);
+    expect(await screen.findByText("已取消選夾，保留原有的儲存設定。")).toHaveAttribute("role", "status");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(client.sessionsAccept).not.toHaveBeenCalled();
   });
 

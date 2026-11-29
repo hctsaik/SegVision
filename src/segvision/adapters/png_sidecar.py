@@ -7,17 +7,19 @@ import hashlib
 import json
 import math
 import os
+import re
 import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
-from PIL import Image
+from PIL import Image, PngImagePlugin
 
 from segvision.core.errors import InvalidMask, PersistenceError
 from segvision.core.types import CommitResult, OutcomeKind, ReviewResult
@@ -35,6 +37,8 @@ _SCHEMA_SHA256 = {
     "accepted-sidecar.schema.json": "5fb0a631c5b3c2cb392f5e189f152985bdb20ff70181bc9c9d31e9e94af3f760",
     "review-sidecar.schema.json": "d7d458f221cfa5537d177c56722a0b9dbf229903ed2e35106633efee3dfa7147",
 }
+_MASK_FILENAME = re.compile(r"([a-zA-Z0-9_-]{1,80})\.v[1-9][0-9]*\.png")
+_MASK_PNG_TAG = "SegVision mask export v1"
 
 
 def _schema_path(name: str) -> Path:
@@ -72,6 +76,76 @@ def _sha(path: Path) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _load_verified_mask(path: Path, metadata: Mapping[str, Any]) -> np.ndarray:
+    if not path.is_file() or path.is_symlink():
+        raise PersistenceError("mask must be a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        data = stream.read()
+    if hashlib.sha256(data).hexdigest() != metadata["sha256"]:
+        raise PersistenceError("mask hash mismatch")
+    with Image.open(BytesIO(data)) as image:
+        pixels = np.asarray(image.convert("L"))
+    if pixels.shape != (metadata["height"], metadata["width"]) or np.any((pixels != 0) & (pixels != 255)):
+        raise InvalidMask("mask must match its published dimensions and binary values")
+    return pixels == 255
+
+
+def _write_mask_png(path: Path, mask: np.ndarray, filename: str) -> None:
+    info = PngImagePlugin.PngInfo()
+    info.add_text(_MASK_PNG_TAG, filename)
+    Image.fromarray(mask.astype(np.uint8) * 255).save(path, format="PNG", pnginfo=info)
+
+
+def is_generated_mask(path: Path) -> bool:
+    """Recognize app exports during auto-discovery of an already scoped path."""
+    match = _MASK_FILENAME.fullmatch(path.name)
+    if match is None:
+        return False
+    try:
+        with Image.open(path, formats=("PNG",)) as image:
+            if image.mode != "L":
+                return False
+            if image.info.get(_MASK_PNG_TAG) == path.name:
+                return True
+            size = image.size
+
+        # Older exports have no tag. Their matching sidecar must prove ownership.
+        sidecar = path.with_name(f"{match[1]}.json")
+        if sidecar.is_symlink() or not sidecar.is_file():
+            return False
+        record = json.loads(sidecar.read_text(encoding="utf-8"))
+        if not isinstance(record, dict):
+            return False
+        status = record.get("status")
+        if status == "accepted":
+            schema, output = "accepted-sidecar.schema.json", "mask"
+        elif status == "needs_review":
+            schema, output = "review-sidecar.schema.json", "draft"
+        else:
+            return False
+        if not _schema_validator(schema).is_valid(record):
+            return False
+        mask = record.get(output)
+        if mask and mask["filename"] == path.name and (mask["width"], mask["height"]) == size:
+            return mask["sha256"] == _sha(path)
+        previous = record.get("supersedes")
+        return bool(
+            status == "accepted"
+            and previous
+            and previous["mask_filename"] == path.name
+            and previous["mask_sha256"] == _sha(path)
+        )
+    except (
+        OSError,
+        ValueError,
+        SyntaxError,
+        Image.DecompressionBombError,
+        PersistenceSchemaUnavailable,
+    ):
+        return False
 
 
 def _now() -> str:
@@ -132,11 +206,13 @@ class AcceptedStore:
         *,
         review_root: str | Path | None = None,
         fault: Callable[[str], None] | None = None,
+        read_only: bool = False,
     ) -> None:
         self.root = Path(root)
-        self.root.mkdir(parents=True, exist_ok=True)
         self.review_root = Path(review_root) if review_root else self.root / "review"
-        self.review_root.mkdir(parents=True, exist_ok=True)
+        if not read_only:
+            self.root.mkdir(parents=True, exist_ok=True)
+            self.review_root.mkdir(parents=True, exist_ok=True)
         self.fault = fault
 
     def _stage(self, stage: str) -> None:
@@ -345,14 +421,14 @@ class AcceptedStore:
         existing = self._load_pair(final_sidecar) if final_sidecar.exists() and not final_sidecar.is_symlink() else None
         if final_sidecar.is_symlink() or (final_sidecar.exists() and (existing is None or existing.sidecar.get("image", {}).get("image_id") != result.image_id)):
             raise PersistenceError("既有標註資料損壞或衝突；請先備份並修復後再儲存。")
-        fd, tmp_mask_name = tempfile.mkstemp(prefix=f".{key}.", suffix=".png", dir=self.root)
+        fd, tmp_mask_name = tempfile.mkstemp(prefix=f".{key}.", suffix=".png.tmp", dir=self.root)
         os.close(fd)
         fd, tmp_side_name = tempfile.mkstemp(prefix=f".{key}.", suffix=".json", dir=self.root)
         os.close(fd)
         tmp_mask, tmp_side = Path(tmp_mask_name), Path(tmp_side_name)
         try:
             self._stage("png_write")
-            Image.fromarray((mask.astype(np.uint8) * 255), mode="L").save(tmp_mask, format="PNG")
+            _write_mask_png(tmp_mask, mask, filename)
             self._stage("png_flush")
             with tmp_mask.open("r+b") as f:
                 os.fsync(f.fileno())
@@ -424,14 +500,32 @@ class AcceptedStore:
     def load(self) -> list[PersistedPair]:
         return [pair for path in sorted(self.root.glob("*.json")) if (pair := self._load_pair(path)) is not None]
 
+    def load_for_image(self, image_id: str) -> PersistedPair | None:
+        pair = self._load_pair(self.root / f"{_storage_key(image_id)}.json")
+        if pair is None or pair.sidecar["image"]["image_id"] != image_id:
+            return None
+        return pair
+
     def load_mask(self, pair: PersistedPair) -> np.ndarray:
-        with Image.open(pair.mask_path) as image:
-            arr = np.asarray(image.convert("L"))
-        return arr == 255
+        return _load_verified_mask(pair.mask_path, pair.sidecar["mask"])
 
 
 class ReviewStore(AcceptedStore):
     """Review metadata is written under a namespace excluded by AcceptedStore.load."""
+
+    def load_for_review(self, image_id: str) -> dict[str, Any] | None:
+        if self.review_root.is_symlink():
+            return None
+        side = self.load_review(self.review_root / f"{_storage_key(image_id)}.json")
+        if side is None or side["image_id"] != image_id:
+            return None
+        return side
+
+    def load_review_mask(self, side: Mapping[str, Any]) -> np.ndarray | None:
+        draft = side["draft"]
+        if draft is None:
+            return None
+        return _load_verified_mask(self.review_root / draft["filename"], draft)
 
     def load_review(self, side_path: Path) -> dict[str, Any] | None:
         try:
@@ -515,10 +609,12 @@ class ReviewStore(AcceptedStore):
                 except (IndexError, ValueError):
                     continue
             filename = f"{key}.v{max(versions, default=0) + 1}.png"
-            fd, tmp_name = tempfile.mkstemp(prefix=f".{key}.", suffix=".png", dir=self.review_root)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{key}.", suffix=".png.tmp", dir=self.review_root
+            )
             os.close(fd)
             draft_tmp = Path(tmp_name)
-            Image.fromarray((draft.astype(np.uint8) * 255), mode="L").save(draft_tmp, format="PNG")
+            _write_mask_png(draft_tmp, draft, filename)
             with draft_tmp.open("r+b") as f:
                 os.fsync(f.fileno())
             side["draft"] = {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   cssToImage,
   imageToCss,
@@ -11,16 +11,30 @@ import {
 } from "./coordinates";
 import { regionBadge, type ComputePhase } from "./region";
 import { BRUSH_RADII, useViewStore, type Tool } from "./store";
+import "./canvas-interaction.css";
 
 const OVERLAY_FILL = "rgba(255, 32, 160, 0.22)";
 const OVERLAY_RGB: readonly [number, number, number] = [255, 32, 160];
 const OVERLAY_FILL_A = 18;
 const OVERLAY_EDGE_A = 235;
 const MIN_STAGE = 32;
+const BOX_DRAG_DISTANCE = 4;
+const CORNER_HIT_RADIUS = 12;
+const MIN_BOX_PIXELS = 4;
+const PAN_KEY_DISTANCE = 40;
+const WHEEL_ZOOM_DISTANCE = 100;
 
 type ImageSize = { width: number; height: number };
 export type ImagePoint = { x: number; y: number };
 export type TwoPointCorner = "first" | "opposite";
+type BoxTool = "roi" | "edit-region";
+type BoxGesture = {
+  tool: BoxTool;
+  start: ImagePoint;
+  anchor: ImagePoint;
+  corner: TwoPointCorner | null;
+  dragged: boolean;
+};
 
 /** Build a half-open XYXY rectangle from two opposite image pixels. */
 export function rectFromCorners(first: ImagePoint, opposite: ImagePoint): Rect {
@@ -181,6 +195,15 @@ function strokeRect(
   ctx.restore();
 }
 
+function drawBoxDraft(ctx: CanvasRenderingContext2D, rect: Rect, viewport: Viewport, tool: BoxTool) {
+  const start = imageToCss(rect[0], rect[1], viewport);
+  ctx.save();
+  ctx.fillStyle = tool === "roi" ? "rgba(255, 208, 56, 0.18)" : "rgba(20, 148, 71, 0.15)";
+  ctx.fillRect(start.x, start.y, (rect[2] - rect[0]) * viewport.zoom, (rect[3] - rect[1]) * viewport.zoom);
+  ctx.restore();
+  strokeRect(ctx, rect, viewport, tool === "roi" ? "#e6b800" : "#149447", true);
+}
+
 function dimOutsideRegion(
   ctx: CanvasRenderingContext2D,
   rect: Rect,
@@ -222,8 +245,11 @@ export function AnnotationCanvas(props: {
   const overlayRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const minimapRef = useRef<HTMLCanvasElement | null>(null);
+  const navigationHintId = useId();
   const drag = useRef<{ x: number; y: number } | null>(null);
   const pan = useRef<{ x: number; y: number } | null>(null);
+  const boxGesture = useRef<BoxGesture | null>(null);
+  const previousPanTool = useRef<Tool>("roi");
   const stroke = useRef<number[][]>([]);
   const activePointerId = useRef<number | null>(null);
   const imageSizeRef = useRef<ImageSize | null>(null);
@@ -238,8 +264,7 @@ export function AnnotationCanvas(props: {
   const [twoPointFirst, setTwoPointFirst] = useState<ImagePoint | null>(null);
   const [twoPointOpposite, setTwoPointOpposite] = useState<ImagePoint | null>(null);
   const [editRegion, setEditRegion] = useState<Rect | null>(null);
-  const [editRegionDraft, setEditRegionDraft] = useState<Rect | null>(null);
-  const visibleEditRegion = editRegionDraft ?? editRegion;
+  const [boxDraft, setBoxDraft] = useState<Rect | null>(null);
   const [draftStroke, setDraftStroke] = useState<number[][]>([]);
   const [maskVisible, setMaskVisible] = useState(true);
   const [boxTip, setBoxTip] = useState<string | null>(null);
@@ -261,6 +286,10 @@ export function AnnotationCanvas(props: {
 
   useEffect(() => {
     if (tool !== "lock-region") setPendingLock(null);
+    if (boxGesture.current && boxGesture.current.tool !== tool) {
+      boxGesture.current = null;
+      setBoxDraft(null);
+    }
   }, [tool]);
 
   useEffect(() => {
@@ -269,9 +298,10 @@ export function AnnotationCanvas(props: {
     setTwoPointFirst(null);
     setTwoPointOpposite(null);
     setEditRegion(null);
-    setEditRegionDraft(null);
+    boxGesture.current = null;
+    setBoxDraft(null);
     setBoxTip(null);
-  }, [snapshot?.protocol_session_id]);
+  }, [snapshot?.protocol_session_id, props.imageUrl]);
 
   function fitFullImage(size?: ImageSize | null) {
     const next = size ?? imageSizeRef.current;
@@ -542,9 +572,10 @@ export function AnnotationCanvas(props: {
         false,
       );
     }
-    if (visibleEditRegion) {
-      strokeRect(ctx, visibleEditRegion, viewport, "#149447", true);
+    if (editRegion && !(tool === "edit-region" && boxDraft)) {
+      strokeRect(ctx, editRegion, viewport, "#149447", true);
     }
+    if (boxDraft && (tool === "roi" || tool === "edit-region")) drawBoxDraft(ctx, boxDraft, viewport, tool);
     const selected = snapshot?.candidates.find(
       (candidate) => candidate.candidate_id === snapshot.selected_candidate_id,
     );
@@ -566,7 +597,7 @@ export function AnnotationCanvas(props: {
         tool === "erase" ? "rgba(198, 40, 40, 0.7)" : "rgba(47, 111, 237, 0.7)",
       );
     }
-  }, [brushRadius, draftStroke, selectedPromptId, snapshot, tool, viewport, viewSize, visibleEditRegion]);
+  }, [boxDraft, brushRadius, draftStroke, editRegion, selectedPromptId, snapshot, tool, viewport, viewSize]);
 
   useEffect(() => {
     const mini = minimapRef.current;
@@ -597,15 +628,18 @@ export function AnnotationCanvas(props: {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const onWheel = (event: WheelEvent) => {
+      if (!imageSizeRef.current || event.deltaY === 0) return;
       event.preventDefault();
       const rect = canvas.getBoundingClientRect();
-      const factor = event.deltaY < 0 ? ZOOM_STEP : 1 / ZOOM_STEP;
+      const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16
+        : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? rect.height : 1;
+      const steps = Math.min(4, Math.max(-4, -event.deltaY * unit / WHEEL_ZOOM_DISTANCE));
       setViewport(
         zoomViewportAt(
           useViewStore.getState().viewport,
           event.clientX - rect.left,
           event.clientY - rect.top,
-          factor,
+          Math.pow(ZOOM_STEP, steps),
         ),
       );
     };
@@ -618,9 +652,8 @@ export function AnnotationCanvas(props: {
       if (event.key === "Alt") setAltHeld(true);
       const target = event.target;
       if (
-        target instanceof HTMLInputElement ||
-        target instanceof HTMLTextAreaElement ||
-        target instanceof HTMLSelectElement
+        event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey ||
+        (target instanceof Element && target.closest('input, textarea, select, [contenteditable="true"]'))
       ) {
         return;
       }
@@ -641,7 +674,7 @@ export function AnnotationCanvas(props: {
       }
       if (event.key.toLowerCase() === "h") {
         event.preventDefault();
-        setTool("pan");
+        if (!event.repeat) togglePanTool();
         return;
       }
       if (event.key.toLowerCase() === "e" && useViewStore.getState().snapshot?.controls.local_edit) {
@@ -673,13 +706,23 @@ export function AnnotationCanvas(props: {
     };
   }, [actualSize, fitImage, frameRoi, setTool, setViewport]);
 
+  function togglePanTool() {
+    const current = useViewStore.getState().tool;
+    if (current === "pan") {
+      setTool(previousPanTool.current);
+    } else {
+      previousPanTool.current = current;
+      setTool("pan");
+    }
+  }
+
   function pointForEvent(e: React.PointerEvent<HTMLCanvasElement>) {
     if (!imageSize) return null;
     const rect = e.currentTarget.getBoundingClientRect();
     return cssToImage(
       e.clientX - rect.left,
       e.clientY - rect.top,
-      viewport,
+      useViewStore.getState().viewport,
       imageSize.width,
       imageSize.height,
     );
@@ -689,7 +732,88 @@ export function AnnotationCanvas(props: {
     return e.button === 1 || (e.button === 0 && (e.altKey || tool === "pan"));
   }
 
+  function startBox(e: React.PointerEvent<HTMLCanvasElement>, boxTool: BoxTool, img: ImagePoint) {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const clickX = e.clientX - rect.left;
+    const clickY = e.clientY - rect.top;
+    const view = useViewStore.getState().viewport;
+    let anchor = img;
+    let corner: TwoPointCorner | null = null;
+    if (boxTool === "edit-region" && twoPointFirst && twoPointOpposite) {
+      const distance = (point: ImagePoint) => {
+        const css = imageToCss(point.x + 0.5, point.y + 0.5, view);
+        return Math.hypot(css.x - clickX, css.y - clickY);
+      };
+      const firstDistance = distance(twoPointFirst);
+      const oppositeDistance = distance(twoPointOpposite);
+      if (Math.min(firstDistance, oppositeDistance) <= CORNER_HIT_RADIUS) {
+        corner = firstDistance <= oppositeDistance ? "first" : "opposite";
+        anchor = corner === "first" ? twoPointOpposite : twoPointFirst;
+      }
+    }
+    boxGesture.current = { tool: boxTool, start: { x: e.clientX, y: e.clientY }, anchor, corner, dragged: false };
+    setBoxTip(null);
+    capturePointer(e);
+  }
+
+  function boxIsDragged(gesture: BoxGesture, e: React.PointerEvent<HTMLCanvasElement>) {
+    return gesture.dragged || Math.hypot(e.clientX - gesture.start.x, e.clientY - gesture.start.y) >= BOX_DRAG_DISTANCE;
+  }
+
+  function commitBox(boxTool: BoxTool, first: ImagePoint, opposite: ImagePoint) {
+    const rect = rectFromCorners(first, opposite);
+    if (rect[2] - rect[0] < MIN_BOX_PIXELS || rect[3] - rect[1] < MIN_BOX_PIXELS) {
+      setBoxTip("框選至少要有 4 × 4 像素，請拉大一點。");
+      return;
+    }
+    setBoxTip(null);
+    if (boxTool === "roi") {
+      setTwoPointFirst(null);
+      setTwoPointOpposite(null);
+      setEditRegion(null);
+      props.onRoi(rect);
+    } else {
+      setTwoPointFirst(first);
+      setTwoPointOpposite(opposite);
+      setEditRegion(rect);
+    }
+  }
+
+  function finishBox(e: React.PointerEvent<HTMLCanvasElement>, gesture: BoxGesture) {
+    const point = pointForEvent(e);
+    boxGesture.current = null;
+    setBoxDraft(null);
+    releasePointerCapture(e);
+    if (!point || e.button !== 0 || tool !== gesture.tool) return;
+    e.preventDefault();
+    if (boxIsDragged(gesture, e)) {
+      if (gesture.corner === "first") commitBox(gesture.tool, point, gesture.anchor);
+      else commitBox(gesture.tool, gesture.anchor, point);
+    } else if (!twoPointFirst) {
+      setTwoPointFirst(point);
+    } else if (gesture.tool === "edit-region" && twoPointOpposite) {
+      // Keep the existing two-click workflow whose subsequent clicks adjust the nearer corner.
+      const corner = nearestTwoPointCorner(point, twoPointFirst, twoPointOpposite);
+      if (corner === "first") commitBox(gesture.tool, point, twoPointOpposite);
+      else commitBox(gesture.tool, twoPointFirst, point);
+    } else {
+      commitBox(gesture.tool, twoPointFirst, point);
+    }
+  }
+
+  function cancelPointerGesture() {
+    activePointerId.current = null;
+    boxGesture.current = null;
+    pan.current = null;
+    drag.current = null;
+    stroke.current = [];
+    setBoxDraft(null);
+    setPanning(false);
+    setDraftStroke([]);
+  }
+
   function releasePointerCapture(e: React.PointerEvent<HTMLCanvasElement>) {
+    activePointerId.current = null;
     if (
       typeof e.currentTarget.hasPointerCapture === "function" &&
       e.currentTarget.hasPointerCapture(e.pointerId) &&
@@ -697,7 +821,6 @@ export function AnnotationCanvas(props: {
     ) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
-    activePointerId.current = null;
   }
 
   function capturePointer(e: React.PointerEvent<HTMLCanvasElement>) {
@@ -749,7 +872,7 @@ export function AnnotationCanvas(props: {
       label: "框選",
       testid: "tool-roi",
       enabled: Boolean(snapshot?.controls.roi),
-      title: "點第一個角，再點對角建立 SAM 搜尋範圍",
+      title: "拖曳拉框，或點兩個對角，建立 SAM 搜尋範圍",
     },
     {
       id: "edit-region",
@@ -759,7 +882,7 @@ export function AnnotationCanvas(props: {
       // availability.  It can be prepared as soon as the current session is
       // still editable; brush/erase remains gated by its own capability.
       enabled: Boolean(snapshot?.controls.roi),
-      title: "點第一個角，再點對角；限制畫筆與擦除範圍",
+      title: "拖曳拉框，或點兩個對角，限制畫筆與擦除範圍",
     },
     {
       id: "point",
@@ -803,7 +926,13 @@ export function AnnotationCanvas(props: {
       enabled: Boolean(snapshot?.controls.lock_region && props.onLockRegion),
       title: "點一下已完成的粉紅區塊，保護它並繼續處理其他區域",
     },
-    { id: "pan", label: "平移", testid: "tool-pan", enabled: Boolean(imageSize) },
+    {
+      id: "pan",
+      label: "平移",
+      testid: "tool-pan",
+      enabled: Boolean(imageSize),
+      title: "按 H 切換平移，或按住 Option / Alt 拖曳",
+    },
   ];
   const focusRect = snapshot?.user_roi_full ?? null;
   const focusCss = focusRect ? imageToCss(focusRect[0], focusRect[1], viewport) : null;
@@ -824,58 +953,66 @@ export function AnnotationCanvas(props: {
     <div className="viewer">
       <div className="viewer-chrome">
         <p className="viewer-hint" data-testid="region-status">
-          {props.statusText ?? "在缺陷周圍點兩個角建立黃框。遮罩只會在這個框裡計算。"}
+          {props.statusText ?? "在缺陷周圍拖曳拉出黃框。遮罩會在這個範圍內計算。"}
         </p>
         <div className="viewer-actions">
           <span data-testid="viewer-hover" className="viewer-hover">
             {hover ? `${hover.x}, ${hover.y}` : imageSize ? `${imageSize.width}×${imageSize.height}` : "–"}
           </span>
-          <button
-            type="button"
-            className="btn viewer-fit"
-            data-testid="viewer-zoom"
-            title="實際像素 1:1"
-            onClick={() => {
-              if (!imageSize) return;
-              actualSize(imageSize.width, imageSize.height);
-            }}
-            disabled={!imageSize}
-          >
-            {Math.round(viewport.zoom * 100)}%
-          </button>
-          <button
-            type="button"
-            className="btn viewer-fit"
-            data-testid="viewer-zoom-out"
-            onClick={() => zoomAtCenter(1 / ZOOM_STEP)}
-            disabled={!imageSize}
-          >
-            −
-          </button>
-          <button
-            type="button"
-            className="btn viewer-fit"
-            data-testid="viewer-zoom-in"
-            onClick={() => zoomAtCenter(ZOOM_STEP)}
-            disabled={!imageSize}
-          >
-            +
-          </button>
+          <div className="viewer-zoom-group" role="group" aria-label="畫布縮放">
+            <button
+              type="button"
+              className="btn viewer-fit"
+              data-testid="viewer-zoom-out"
+              aria-label="縮小"
+              title="縮小（−）"
+              onClick={() => zoomAtCenter(1 / ZOOM_STEP)}
+              disabled={!imageSize}
+            >
+              −
+            </button>
+            <button
+              type="button"
+              className="btn viewer-fit viewer-zoom"
+              data-testid="viewer-zoom"
+              aria-label={`目前縮放 ${Math.round(viewport.zoom * 100)}%，切換至原尺寸`}
+              title="回到原尺寸（100%）"
+              onClick={() => {
+                if (!imageSize) return;
+                actualSize(imageSize.width, imageSize.height);
+              }}
+              disabled={!imageSize}
+            >
+              {Math.round(viewport.zoom * 100)}%
+              <span className="viewer-zoom-original">原尺寸</span>
+            </button>
+            <button
+              type="button"
+              className="btn viewer-fit"
+              data-testid="viewer-zoom-in"
+              aria-label="放大"
+              title="放大（+）"
+              onClick={() => zoomAtCenter(ZOOM_STEP)}
+              disabled={!imageSize}
+            >
+              +
+            </button>
+          </div>
           <button
             type="button"
             className="btn viewer-fit"
             data-testid="viewer-fit"
-            title="讓整張圖符合視窗"
+            title="讓整張圖符合視窗（0）"
             onClick={() => fitFullImage()}
             disabled={!imageSize}
           >
-            適應
+            適合視窗
           </button>
           <button
             type="button"
             className="btn viewer-fit"
             data-testid="viewer-frame-roi"
-            title={hasRoi ? "把畫面縮放到黃框" : "先點兩個角建立黃框才能縮放"}
+            title={hasRoi ? "把畫面縮放到黃框（9）" : "先建立黃框才能縮放"}
             onClick={frameCurrentRoi}
             disabled={!hasRoi}
           >
@@ -885,6 +1022,7 @@ export function AnnotationCanvas(props: {
             type="button"
             className={maskVisible ? "btn viewer-fit active" : "btn viewer-fit"}
             data-testid="toggle-mask"
+            aria-pressed={maskVisible}
             title="顯示或隱藏切割結果（O）"
             onClick={() => setMaskVisible((value) => !value)}
             disabled={!mask}
@@ -908,7 +1046,7 @@ export function AnnotationCanvas(props: {
         </div>
       </div>
       <div className="viewer-stage" ref={stageRef}>
-        <div className="viewer-tools" role="toolbar" aria-label="Annotation tools">
+        <div className="viewer-tools" role="group" aria-label="標註工具">
           {overlayTools.map((item) => (
             <button
               key={item.id}
@@ -918,14 +1056,21 @@ export function AnnotationCanvas(props: {
               disabled={!item.enabled}
               title={item.title}
               aria-pressed={tool === item.id}
+              aria-keyshortcuts={item.id === "pan" ? "H" : undefined}
               onClick={() => {
-                if (item.id === "roi" || item.id === "edit-region") {
+                if (item.id === "pan") {
+                  togglePanTool();
+                  return;
+                }
+                if ((item.id === "roi" || item.id === "edit-region") &&
+                    !(tool === "pan" && previousPanTool.current === item.id)) {
                   // Clicking the mode button again starts a fresh pair of
                   // corners, which is also the escape hatch after a bad box.
                   setTwoPointFirst(null);
                   setTwoPointOpposite(null);
                   setEditRegion(null);
-                  setEditRegionDraft(null);
+                  boxGesture.current = null;
+                  setBoxDraft(null);
                   setBoxTip(null);
                 }
                 setTool(item.id);
@@ -935,7 +1080,7 @@ export function AnnotationCanvas(props: {
             </button>
           ))}
         </div>
-        {samToolReason ? (
+        {samToolReason && snapshot?.candidates.length ? (
           <div className="viewer-tool-note" data-testid="sam-tool-reason">
             <span>{samToolReason}</span>
             {selectedCandidate?.source === "manual_edit" || selectedCandidate?.source === "manual_empty" ? (
@@ -952,17 +1097,20 @@ export function AnnotationCanvas(props: {
         ) : null}
         {tool === "roi" || tool === "edit-region" ? (
           <div className="two-point-box-note" data-testid="two-point-box-instruction">
-            {tool === "roi"
+            {boxDraft
+              ? `${boxDraft[2] - boxDraft[0]} × ${boxDraft[3] - boxDraft[1]} px · 放開完成`
+              : tool === "roi"
               ? twoPointFirst
-                ? "第一個角已選，請再點對角送出 SAM 框選"
-                : "請點第一個角，再點對角建立 SAM 搜尋範圍"
+                ? "第一個角已選，縮放或平移後可再點對角；Esc 取消"
+                : "拖曳建立搜尋範圍。也可先點第一個角，再點對角"
               : twoPointOpposite
-                ? "編輯範圍已建立；繼續點擊會替換距離最近的角點，或選畫筆／擦除"
+                ? "編輯範圍已建立，可拖曳角點調整，再選畫筆或擦除"
                 : twoPointFirst
-                  ? "第一個角已選，請再點對角完成編輯範圍"
-                  : "請點第一個角，再點對角建立畫筆／擦除編輯範圍"}
+                  ? "第一個角已選，請再點對角完成編輯範圍；Esc 取消"
+                  : "拖曳設定編輯範圍；用點選時，請點第一個角，再點對角"}
           </div>
         ) : null}
+        {tool === "pan" ? <div className="two-point-box-note">拖曳平移，按 H 回到原工具</div> : null}
         {editRegion && (tool === "brush" || tool === "erase") ? (
           <div className="edit-region-note" data-testid="edit-region-note">
             編輯範圍：畫筆／擦除只修改框內
@@ -972,7 +1120,6 @@ export function AnnotationCanvas(props: {
               data-testid="clear-edit-region"
               onClick={() => {
                 setEditRegion(null);
-                setEditRegionDraft(null);
                 setTwoPointFirst(null);
                 setTwoPointOpposite(null);
               }}
@@ -1026,8 +1173,33 @@ export function AnnotationCanvas(props: {
           data-view-height={viewSize.height}
           width={Math.max(1, Math.round(viewSize.width * (viewport.dpr || 1)))}
           height={Math.max(1, Math.round(viewSize.height * (viewport.dpr || 1)))}
+          tabIndex={imageSize ? 0 : -1}
+          aria-label="影像標註畫布"
+          aria-describedby={navigationHintId}
           style={{ touchAction: "none", cursor }}
+          onKeyDown={(e) => {
+            if (!imageSize) return;
+            if (e.key === "Escape" && (boxGesture.current || (twoPointFirst && !twoPointOpposite))) {
+              const pointerId = activePointerId.current;
+              cancelPointerGesture();
+              if (pointerId !== null && e.currentTarget.hasPointerCapture?.(pointerId)) {
+                e.currentTarget.releasePointerCapture(pointerId);
+              }
+              if (!twoPointOpposite) setTwoPointFirst(null);
+              setBoxTip(null);
+              e.preventDefault();
+              return;
+            }
+            if (activePointerId.current !== null || e.altKey || e.metaKey || e.ctrlKey) return;
+            const dx = e.key === "ArrowLeft" ? PAN_KEY_DISTANCE : e.key === "ArrowRight" ? -PAN_KEY_DISTANCE : 0;
+            const dy = e.key === "ArrowUp" ? PAN_KEY_DISTANCE : e.key === "ArrowDown" ? -PAN_KEY_DISTANCE : 0;
+            if (!dx && !dy) return;
+            e.preventDefault();
+            setViewport(panViewport(useViewStore.getState().viewport, dx, dy));
+          }}
           onPointerDown={(e) => {
+            if (!imageSize || activePointerId.current !== null) return;
+            e.currentTarget.focus({ preventScroll: true });
             if (isPanGesture(e)) {
               e.preventDefault();
               capturePointer(e);
@@ -1038,8 +1210,10 @@ export function AnnotationCanvas(props: {
             const img = pointForEvent(e);
             if (!img) return;
             if (tool === "roi" || tool === "edit-region") {
-              // PhoneCV-compatible tap mode: do not capture the pointer or
-              // start a drag. The click is committed in pointer-up below.
+              if (e.button === 0 && (tool === "edit-region" || snapshot?.controls.roi)) {
+                e.preventDefault();
+                startBox(e, tool, img);
+              }
               return;
             }
             // Prevent the WebView's native drag/text-selection handling from
@@ -1095,6 +1269,12 @@ export function AnnotationCanvas(props: {
               pan.current = { x: e.clientX, y: e.clientY };
               return;
             }
+            const gesture = boxGesture.current;
+            if (gesture && img && boxIsDragged(gesture, e)) {
+              gesture.dragged = true;
+              setBoxDraft(rectFromCorners(gesture.anchor, img));
+              return;
+            }
             if (!drag.current) return;
             if (img) {
               stroke.current.push([img.x, img.y]);
@@ -1112,73 +1292,14 @@ export function AnnotationCanvas(props: {
               releasePointerCapture(e);
               return;
             }
-            if (tool === "roi" || tool === "edit-region") {
-              if (e.button !== 0) return;
-              e.preventDefault();
-              const img = pointForEvent(e);
-              if (!img) {
-                return;
-              }
-              if (!twoPointFirst) {
-                setTwoPointFirst(img);
-                setTwoPointOpposite(null);
-                // Keep the first tap as a marker only. PhoneCV does not draw
-                // a cursor-following preview rectangle between taps.
-                setEditRegionDraft(null);
-                setBoxTip(null);
-                return;
-              }
-              if (twoPointOpposite) {
-                if (tool === "roi") {
-                  // A SAM box is submitted on the second tap.  The local
-                  // edit-area tool is the one that supports repeated corner
-                  // replacement after a rectangle already exists.
-                  setTwoPointFirst(null);
-                  setTwoPointOpposite(null);
-                  setEditRegion(null);
-                  setEditRegionDraft(null);
-                  setBoxTip(null);
-                  return;
-                }
-                // Match PhoneCV: every subsequent tap replaces whichever
-                // corner is closer in on-screen image pixels; no drag or hit
-                // radius is involved.
-                const corner = nearestTwoPointCorner(img, twoPointFirst, twoPointOpposite);
-                const nextFirst = corner === "first" ? img : twoPointFirst;
-                const nextOpposite = corner === "opposite" ? img : twoPointOpposite;
-                const nextRect = rectFromCorners(nextFirst, nextOpposite);
-                if (nextRect[2] - nextRect[0] < 4 || nextRect[3] - nextRect[1] < 4) {
-                  setEditRegionDraft(editRegion);
-                  setBoxTip("兩個角點至少要相隔 4 個像素");
-                  return;
-                }
-                setTwoPointFirst(nextFirst);
-                setTwoPointOpposite(nextOpposite);
-                setEditRegion(nextRect);
-                setEditRegionDraft(null);
-                setBoxTip(null);
-                return;
-              }
-              const rect = rectFromCorners(twoPointFirst, img);
-              if (rect[2] - rect[0] < 4 || rect[3] - rect[1] < 4) {
-                setBoxTip("兩個角要離遠一點，才能包住缺陷");
-                return;
-              }
-              setTwoPointOpposite(img);
-              if (tool === "roi") {
-                props.onRoi(rect);
-                setTwoPointFirst(null);
-                setTwoPointOpposite(null);
-                setEditRegion(null);
-                setEditRegionDraft(null);
-              } else {
-                setEditRegion(rect);
-                setEditRegionDraft(null);
-              }
-              setBoxTip(null);
+            if (boxGesture.current) {
+              finishBox(e, boxGesture.current);
               return;
             }
-            if (!drag.current) return;
+            if (!drag.current) {
+              if (activePointerId.current === e.pointerId) releasePointerCapture(e);
+              return;
+            }
             e.preventDefault();
             drag.current = null;
             setDraftStroke([]);
@@ -1189,12 +1310,12 @@ export function AnnotationCanvas(props: {
             stroke.current = [];
           }}
           onPointerCancel={(e) => {
+            if (activePointerId.current !== e.pointerId) return;
             releasePointerCapture(e);
-            pan.current = null;
-            drag.current = null;
-            setPanning(false);
-            setDraftStroke([]);
-            stroke.current = [];
+            cancelPointerGesture();
+          }}
+          onLostPointerCapture={(e) => {
+            if (activePointerId.current === e.pointerId) cancelPointerGesture();
           }}
           onDoubleClick={(e) => {
             e.preventDefault();
@@ -1206,22 +1327,23 @@ export function AnnotationCanvas(props: {
         <canvas
           ref={overlayRef}
           className="viewer-overlay"
+          aria-hidden="true"
           width={Math.max(1, Math.round(viewSize.width * (viewport.dpr || 1)))}
           height={Math.max(1, Math.round(viewSize.height * (viewport.dpr || 1)))}
         />
-        {visibleEditRegion ? (
+        {editRegion && !(tool === "edit-region" && boxDraft) ? (
           <div
             className="edit-region-label"
             data-testid="edit-region-overlay"
             style={{
-              left: Math.max(4, visibleEditRegion[0] * viewport.zoom + viewport.panX),
-              top: Math.max(4, visibleEditRegion[1] * viewport.zoom + viewport.panY - 20),
+              left: Math.max(4, editRegion[0] * viewport.zoom + viewport.panX),
+              top: Math.max(4, editRegion[1] * viewport.zoom + viewport.panY - 20),
             }}
           >
             編輯範圍
           </div>
         ) : null}
-        {twoPointFirst ? (() => {
+        {twoPointFirst && !boxDraft ? (() => {
           const css = imageToCss(twoPointFirst.x, twoPointFirst.y, viewport);
           return (
             <div
@@ -1234,7 +1356,7 @@ export function AnnotationCanvas(props: {
             >1</div>
           );
         })() : null}
-        {twoPointOpposite ? (() => {
+        {twoPointOpposite && !boxDraft ? (() => {
           const css = imageToCss(twoPointOpposite.x, twoPointOpposite.y, viewport);
           return (
             <div
@@ -1276,7 +1398,7 @@ export function AnnotationCanvas(props: {
           </div>
         ) : null}
         {boxTip ? (
-          <div className="box-tip" data-testid="box-too-small">
+          <div className="box-tip" data-testid="box-too-small" role="alert">
             {boxTip}
           </div>
         ) : null}
@@ -1324,6 +1446,9 @@ export function AnnotationCanvas(props: {
           </button>
         ) : null}
       </div>
+      <p id={navigationHintId} className="viewer-navigation-hint">
+        滾輪以游標位置縮放 · 按住 Option / Alt 拖曳平移 · 選取畫布後可用方向鍵平移
+      </p>
     </div>
   );
 }

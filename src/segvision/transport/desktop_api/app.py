@@ -248,6 +248,7 @@ def create_app(
             item_id=str(body.get("item_id") or ""),
             request_id=str(body["request_id"]),
             prototype_match=bool(body.get("prototype_match")),
+            output_root=_output_path(request),
         )
 
     @app.get("/v1/sessions/{session_id}")
