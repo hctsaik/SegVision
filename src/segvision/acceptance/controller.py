@@ -25,7 +25,7 @@ from typing import Any
 
 from segvision.core.errors import ContractValidationError
 
-from .common import hashed_path, maintained_tree_hash, repo_root, sha256_bytes, sha256_file
+from .common import hashed_path, maintained_tree_hash, repo_root, sha256_bytes, sha256_file, source_identity
 from .contracts import validate_contracts
 from .evidence import validate_evidence
 from .evidence_builder import _ram_bytes
@@ -76,13 +76,16 @@ def _openspec_hash(change_dir: Path) -> str:
 def _resolve_command(command: str, root: Path) -> list[str]:
     command = command.strip()
 
+    scripts_dir = "Scripts" if os.name == "nt" else "bin"
+    python_name = "python.exe" if os.name == "nt" else "python"
+    venv_python = root / ".venv" / scripts_dir / python_name
+
     def direct(executable: Path, remainder: str) -> list[str]:
         args = [part.strip('"') for part in shlex.split(remainder, posix=False)]
         return [str(executable), *args]
 
     if command.startswith("python ") or command == "python":
-        executable = root / ".venv" / "Scripts" / "python.exe"
-        return direct(executable, command[len("python") :])
+        return direct(venv_python, command[len("python") :])
     elif command.startswith("py -3.11 -m venv"):
         # The scaffold task intentionally invokes the system Python launcher
         # to create or repair the repository environment.  Reusing the target
@@ -92,16 +95,14 @@ def _resolve_command(command: str, root: Path) -> list[str]:
             return ["py.exe", "-3.11", *shlex.split(command[len("py -3.11") :], posix=False)]
         return ["python3.11", *shlex.split(command[len("py -3.11") :], posix=False)]
     elif command.startswith("py -3.11"):
-        executable = root / ".venv" / "Scripts" / "python.exe"
-        return direct(executable, command[len("py -3.11") :])
+        return direct(venv_python, command[len("py -3.11") :])
     elif command.startswith(".venv\\Scripts\\python.exe"):
-        executable = root / ".venv" / "Scripts" / "python.exe"
-        return direct(executable, command[len(".venv\\Scripts\\python.exe") :])
+        return direct(venv_python, command[len(".venv\\Scripts\\python.exe") :])
     elif command.startswith("ruff ") or command == "ruff":
-        executable = root / ".venv" / "Scripts" / "ruff.exe"
+        executable = root / ".venv" / scripts_dir / ("ruff.exe" if os.name == "nt" else "ruff")
         return direct(executable, command[len("ruff") :])
     elif command.startswith("mypy ") or command == "mypy":
-        executable = root / ".venv" / "Scripts" / "mypy.exe"
+        executable = root / ".venv" / scripts_dir / ("mypy.exe" if os.name == "nt" else "mypy")
         return direct(executable, command[len("mypy") :])
     elif command == "openspec" or command.startswith("openspec "):
         # npm installs OpenSpec as a PowerShell shim on Windows.  Resolve the
@@ -129,7 +130,9 @@ def execute_command(command: str, *, root: Path) -> dict[str, Any]:
     # Treat an already-valid locked venv as an idempotent scaffold success and
     # record a real probe instead of mutating the active interpreter.
     if command.strip().lower() == "py -3.11 -m venv .venv":
-        interpreter = root / ".venv" / "Scripts" / "python.exe"
+        scripts_dir = "Scripts" if os.name == "nt" else "bin"
+        python_name = "python.exe" if os.name == "nt" else "python"
+        interpreter = root / ".venv" / scripts_dir / python_name
         if interpreter.is_file():
             probe = subprocess.run(
                 [
@@ -288,9 +291,7 @@ def _evidence(
         "domain_inputs_manifest_sha256": None,
         "dependency_checkpoints": list(dependency_checkpoints or []),
         "source": {
-            "revision": None,
-            "dirty_paths": [],
-            "file_tree_sha256": maintained_tree_hash(root),
+            **source_identity(root),
             "openspec_sha256": _openspec_hash(change_dir),
         },
         "environment": {

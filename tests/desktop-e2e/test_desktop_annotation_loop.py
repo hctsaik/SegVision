@@ -64,6 +64,14 @@ def _stop(process: subprocess.Popen[str]) -> None:
         process.wait(timeout=5)
 
 
+def _launch_chromium(playwright):
+    """Use Playwright Chromium by default, or a named installed browser when requested."""
+    channel = os.environ.get("SEGVISION_CHROMIUM_CHANNEL")
+    if channel:
+        return playwright.chromium.launch(channel=channel)
+    return playwright.chromium.launch()
+
+
 @pytest.fixture
 def dataset(tmp_path: Path) -> tuple[Path, np.ndarray, np.ndarray]:
     rgb = np.zeros((120, 160, 3), dtype=np.uint8)
@@ -85,6 +93,14 @@ def test_chromium_open_overlay_roi_and_persisted_outcome(
 ):
     pytest.importorskip("playwright.sync_api")
     dataset_root, expected_rgb, expected_gold = dataset
+    if outcome == "needs_review":
+        next_rgb = np.zeros_like(expected_rgb)
+        next_rgb[20:70, 35:95] = (100, 20, 10)
+        Image.fromarray(next_rgb).save(dataset_root / "part_b.png")
+        manifest_path = dataset_root / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["items"].append("part_b.png")
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     secret = "e2e-secret"
     ui_port = _free_port()
     env = os.environ.copy()
@@ -135,10 +151,17 @@ def test_chromium_open_overlay_roi_and_persisted_outcome(
         output = tmp_path / "out"
         output.mkdir()
         with sync_playwright() as p:
-            browser = p.chromium.launch()
+            browser = _launch_chromium(p)
             page = browser.new_page()
             page_errors: list[str] = []
             console_errors: list[str] = []
+            opened_dataset_ids: list[str] = []
+            page.on(
+                "response",
+                lambda response: opened_dataset_ids.append(response.json()["dataset_id"])
+                if response.url.endswith("/v1/datasets/open")
+                else None,
+            )
             page.on("pageerror", lambda error: page_errors.append(str(error)))
             page.on(
                 "console",
@@ -306,6 +329,31 @@ def test_chromium_open_overlay_roi_and_persisted_outcome(
                 draft_path = output / "review" / draft["filename"]
                 assert draft_path.is_file()
                 assert hashlib.sha256(draft_path.read_bytes()).hexdigest() == draft["sha256"]
+                work_status = httpx.get(
+                    f"http://127.0.0.1:{sidecar_port}/v1/datasets/{opened_dataset_ids[-1]}/work-status",
+                    headers={**headers, "X-SegVision-Output-Path": str(output)},
+                )
+                assert work_status.status_code == 200, work_status.text
+                assert work_status.json()["items"][0]["status"] == "needs-review", work_status.json()
+                page.wait_for_function(
+                    "() => document.querySelector('[data-testid=work-progress]')?.textContent?.includes('待複核 1')"
+                )
+                page.get_by_test_id("next-after-review").click()
+                page.wait_for_function(
+                    """(priorSessionId) => {
+                        const canvas = document.querySelector('[data-testid=annotation-canvas]');
+                        const nextSessionId = canvas?.getAttribute('data-session-id');
+                        return Boolean(nextSessionId && nextSessionId !== priorSessionId);
+                    }""",
+                    arg=session_id,
+                )
+                next_session_id = page.get_by_test_id("annotation-canvas").get_attribute("data-session-id")
+                assert next_session_id and next_session_id != session_id
+                next_snapshot = httpx.get(
+                    f"http://127.0.0.1:{sidecar_port}/v1/sessions/{next_session_id}", headers=headers
+                ).json()
+                assert next_snapshot["image_id"] == "part_b"
+                assert next_snapshot["workflow_state"] == "IMAGE_OPEN"
             assert not page_errors
             assert not console_errors
             browser.close()
@@ -318,8 +366,9 @@ def test_chromium_open_overlay_roi_and_persisted_outcome(
     not os.environ.get("NATIVEAPP_V2_ROOT"),
     reason="set NATIVEAPP_V2_ROOT to run the public NativeApp web-host journey",
 )
+@pytest.mark.parametrize("simulate_clock_discontinuity", [False, True])
 def test_nativeapp_public_same_origin_web_host_reaches_visible_segmentation_flow(
-    dataset: tuple[Path, np.ndarray, np.ndarray], tmp_path: Path
+    dataset: tuple[Path, np.ndarray, np.ndarray], tmp_path: Path, simulate_clock_discontinuity: bool
 ):
     """Exercise the built React UI through NativeApp's public same-origin web host."""
     pytest.importorskip("playwright.sync_api")
@@ -353,6 +402,7 @@ def test_nativeapp_public_same_origin_web_host_reaches_visible_segmentation_flow
             "SEGVISION_DATASET": str(dataset_root),
             "SEGVISION_OUTPUT": str(output),
             "SEGVISION_PREFER_REAL": "1" if use_real_model else "0",
+            "SEGVISION_ACTOR": "scripted_test",
         }
     )
     if use_real_model:
@@ -394,7 +444,7 @@ def test_nativeapp_public_same_origin_web_host_reaches_visible_segmentation_flow
         from playwright.sync_api import expect, sync_playwright
 
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch()
+            browser = _launch_chromium(playwright)
             page = browser.new_page()
             requests: list[str] = []
             responses: list[tuple[str, int, str]] = []
@@ -464,6 +514,94 @@ def test_nativeapp_public_same_origin_web_host_reaches_visible_segmentation_flow
             page.mouse.click(*point(130, 95))
             expect(page.get_by_test_id("candidate-1")).to_be_visible(timeout=30_000)
             page.get_by_test_id("candidate-1").click()
+            # Make a local correction and verify the persisted draft survives
+            # a complete web-host restart before the explicit Accept.
+            page.keyboard.press("]")
+            expect(page.get_by_test_id("workflow-state")).to_have_attribute(
+                "data-state", "LOCAL_EDITING", timeout=30_000
+            )
+            expect(page.get_by_test_id("draft-status")).to_contain_text("已自動儲存", timeout=30_000)
+            draft_sidecars = list((dataset_root / "drafts").rglob("*.json"))
+            assert draft_sidecars
+            latest_draft = max(draft_sidecars, key=lambda path: path.stat().st_mtime_ns)
+            draft_bytes = latest_draft.read_bytes()
+            draft_record = json.loads(draft_bytes)
+            original_roi_origin = draft_record["checkpoint"]["state"]["items"]["first_roi_locked_at"]
+            if simulate_clock_discontinuity:
+                # Isolated fixture: simulate a different OS clock epoch without
+                # changing the host clock or claiming a physical reboot.
+                checkpoint = draft_record["checkpoint"]
+                checkpoint["state"]["items"]["clock_origin_id"] = "simulated-other-boot"
+                canonical = json.dumps(checkpoint["state"], sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                checkpoint["sha256"] = hashlib.sha256(canonical).hexdigest()
+                draft_bytes = json.dumps(draft_record, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8") + b"\n"
+                latest_draft.write_bytes(draft_bytes)
+            draft_mask_path = latest_draft.parent / draft_record["mask"]["path"]
+            draft_mask_bytes = draft_mask_path.read_bytes()
+            assert hashlib.sha256(draft_mask_bytes).hexdigest() == draft_record["mask"]["sha256"]
+            original_host_pid = host.pid
+            _stop(host)
+            host = start_host("a")
+            _wait_http(host_url + "/health", timeout=240 if use_real_model else 45)
+            assert host.pid != original_host_pid
+            page.goto(host_url)
+            page.evaluate(
+                """(paths) => {
+                    const queue = [...paths];
+                    window.cimHost.chooseFile = async () => ({ canceled: false, paths: [queue.shift()] });
+                }""",
+                picks,
+            )
+            with page.expect_response(lambda response: "/v1/drafts/load" in response.url) as restore_response:
+                page.get_by_test_id("open-dataset").click()
+            expect(page.get_by_text("part.png")).to_be_visible(timeout=10_000)
+            expect(page.get_by_test_id("workflow-state")).to_have_attribute(
+                "data-state", "LOCAL_EDITING", timeout=30_000
+            )
+            if simulate_clock_discontinuity:
+                expect(page.get_by_test_id("roi-timing-unavailable")).to_be_visible()
+                assert page.get_by_test_id("roi-timer").count() == 0
+            assert latest_draft.read_bytes() == draft_bytes
+            assert draft_mask_path.read_bytes() == draft_mask_bytes
+            assert restore_response.value.status == 200
+            restored_snap = restore_response.value.json()["snapshot"]
+            restored_mask_bytes = bytes(page.evaluate(
+                """async (token) => {
+                    const asset = await window.__SEGVISION_CIM_HOST__.loadAsset(token);
+                    const response = await fetch(asset.url);
+                    return Array.from(new Uint8Array(await response.arrayBuffer()));
+                }""",
+                restored_snap["assets"]["mask"],
+            ))
+            restored_mask = np.asarray(Image.open(io.BytesIO(restored_mask_bytes)).convert("L")) > 127
+            draft_mask = np.asarray(Image.open(io.BytesIO(draft_mask_bytes)).convert("L")) > 127
+            x0, y0, x1, y1 = restored_snap["crop_rect_full"]
+            np.testing.assert_array_equal(restored_mask, draft_mask[y0:y1, x0:x1])
+            evidence_dir = output / ".test-evidence"
+            evidence_dir.mkdir()
+            (evidence_dir / "draft-sidecar.json.bin").write_bytes(draft_bytes)
+            (evidence_dir / "draft-mask.png.bin").write_bytes(draft_mask_bytes)
+            (evidence_dir / "restored-crop.png.bin").write_bytes(restored_mask_bytes)
+            (evidence_dir / "restored-snapshot.json.bin").write_text(json.dumps(restored_snap), encoding="utf-8")
+            expect(page.get_by_test_id("undo")).to_be_enabled()
+            page.get_by_test_id("undo").click()
+            expect(page.get_by_test_id("redo")).to_be_enabled()
+            page.get_by_test_id("redo").click()
+            expect(page.get_by_test_id("redo")).to_be_disabled()
+            expect(page.get_by_test_id("draft-status")).to_contain_text("已自動儲存", timeout=30_000)
+            page.get_by_test_id("choose-output").click()
+            expect(page.get_by_test_id("output-grant")).to_be_visible()
+            # Simulate another save holding the output-key lock.  The UI must
+            # preserve the candidate and permit the same user action to retry.
+            accept_lock = output / ".part.accept.lock"
+            accept_lock.write_bytes(b"synthetic in-flight save")
+            candidate_before = page.get_by_test_id("candidate-1").count()
+            page.get_by_test_id("accept").click()
+            expect(page.get_by_test_id("operation-error")).to_contain_text("正在儲存", timeout=30_000)
+            assert accept_lock.read_bytes() == b"synthetic in-flight save"
+            assert not list(output.glob("*.json"))
+            assert page.get_by_test_id("candidate-1").count() == candidate_before
+            accept_lock.unlink()
             page.get_by_test_id("accept").click()
             expect(page.get_by_test_id("workflow-state")).to_have_attribute(
                 "data-state", "ACCEPTED", timeout=30_000
@@ -475,8 +613,20 @@ def test_nativeapp_public_same_origin_web_host_reaches_visible_segmentation_flow
             sidecar_bytes = sidecars[0].read_bytes()
             record = json.loads(sidecar_bytes)
             assert record["status"] == "accepted"
+            assert record["acceptance_actor"] == "scripted_test"
             assert record["training_eligible"] is True
             assert record["image"]["image_id"] == "part"
+            if simulate_clock_discontinuity:
+                assert record["schema_version"] == 3
+                assert record["timing"]["measurement_status"] == "not_comparable_clock_discontinuity"
+                assert record["timing"]["first_roi_locked_ns"] == int(original_roi_origin * 1_000_000_000)
+                assert record["timing"]["annotation_time_ms"] is None
+                assert record["timing"]["within_30_accept"] is False
+            else:
+                assert record["schema_version"] == 2
+            assert record["ancestry"][0]["provenance"] == draft_record["ancestry"]
+            assert record["operations"] == draft_record["operation_history"]
+            assert any(entry["provenance"]["generator_kind"] == "model" for entry in record["ancestry"])
             mask_path = output / record["mask"]["filename"]
             assert mask_path.is_file()
             mask_bytes = mask_path.read_bytes()
@@ -485,6 +635,25 @@ def test_nativeapp_public_same_origin_web_host_reaches_visible_segmentation_flow
             assert accepted_mask.shape == (120, 160)
             assert set(np.unique(accepted_mask).tolist()) <= {0, 255}
             assert np.any(accepted_mask)
+            page.get_by_test_id("labelme-preview").click()
+            expect(page.get_by_test_id("labelme-preview-result")).to_be_visible(timeout=30_000)
+            if page.get_by_test_id("labelme-ack-cleanup").is_visible():
+                page.get_by_test_id("labelme-ack-cleanup").click()
+            page.get_by_test_id("labelme-export").click()
+            expect(page.get_by_test_id("operation-error")).to_contain_text("已有同名", timeout=30_000)
+            assert sidecars[0].read_bytes() == sidecar_bytes
+            assert mask_path.read_bytes() == mask_bytes
+            labelme_output = tmp_path / "labelme-output"
+            labelme_output.mkdir()
+            page.evaluate("(path) => { window.cimHost.chooseFile = async () => ({ canceled: false, paths: [path] }); }", str(labelme_output))
+            page.get_by_test_id("choose-output").click()
+            expect(page.get_by_test_id("output-grant")).to_contain_text("labelme-output", timeout=30_000)
+            page.get_by_test_id("labelme-export").click()
+            expect(page.get_by_test_id("save-note")).to_contain_text("LabelMe JSON 已輸出", timeout=30_000)
+            assert page.get_by_test_id("operation-error").count() == 0
+            assert json.loads((labelme_output / "part.json").read_text(encoding="utf-8"))["imagePath"] == "part.png"
+            assert sidecars[0].read_bytes() == sidecar_bytes
+            assert mask_path.read_bytes() == mask_bytes
             assert requests
             unexpected = [url for url in requests if not url.startswith(host_url + "/v1/")]
             assert not unexpected, unexpected

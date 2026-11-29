@@ -163,6 +163,9 @@ class AnnotationSession:
         self._operations: list[dict[str, Any]] = []
         self._accepted = False
         self._closed = False
+        self._timing_measurement_status = "comparable"
+        self._timing_clock_epoch = 0
+        self._clock_transition_pending = False
         lock_ns = time.monotonic_ns()
         self._first_roi_locked_at = lock_ns / 1_000_000_000
         self.events: list[dict[str, Any]] = []
@@ -287,8 +290,14 @@ class AnnotationSession:
             "session_closed": "job_cancelled",
         }.get(name, name)
         ns = time.monotonic_ns() if timestamp_ns is None else int(timestamp_ns)
-        previous = self.events[-1]["monotonic_ns"] if self.events else 0
-        ns = max(ns, previous)
+        if self._clock_transition_pending:
+            payload["clock_discontinuity"] = True
+            self._clock_transition_pending = False
+        else:
+            previous = self.events[-1]["monotonic_ns"] if self.events else 0
+            ns = max(ns, previous)
+        if self._timing_measurement_status != "comparable":
+            payload["timing_clock_epoch"] = self._timing_clock_epoch
         job_id = payload.pop("job_id", None)
         candidate_id = payload.pop("candidate_id", None)
         actor = payload.pop("actor", "system")
@@ -1363,7 +1372,8 @@ class AnnotationSession:
         boundary = image_boundary_warning(full, self.context)
         if boundary:
             warnings.append(boundary)
-        elapsed_ms = (time.monotonic() - self._first_roi_locked_at) * 1000.0
+        timing_comparable = self._timing_measurement_status == "comparable"
+        elapsed_ms = (time.monotonic() - self._first_roi_locked_at) * 1000.0 if timing_comparable else None
         provenance = {
             "candidate": c.to_dict(),
             "geometry": self.context.to_dict(),
@@ -1377,8 +1387,10 @@ class AnnotationSession:
             "first_valid_accept_time_ms": elapsed_ms,
             "annotation_time_ms": elapsed_ms,
             "decision_time_ms": elapsed_ms,
-            "within_30_accept": elapsed_ms < 30_000,
+            "within_30_accept": timing_comparable and elapsed_ms is not None and elapsed_ms < 30_000,
         }
+        if not timing_comparable:
+            provenance["timing_measurement_status"] = self._timing_measurement_status
         ancestry: list[dict[str, Any]] = []
         cursor: Candidate | None = c
         seen: set[str] = set()
@@ -1462,7 +1474,9 @@ class AnnotationSession:
                 "geometry": self.context.to_dict(),
                 "candidate_id": c.candidate_id if c else None,
                 "source_sha256": self._source_sha256,
-                "decision_time_ms": (time.monotonic() - self._first_roi_locked_at) * 1000.0,
+                "decision_time_ms": (time.monotonic() - self._first_roi_locked_at) * 1000.0 if self._timing_measurement_status == "comparable" else None,
+                "first_roi_locked_ns": int(self._first_roi_locked_at * 1_000_000_000),
+                "timing_measurement_status": self._timing_measurement_status,
             },
         )
         self._record("needs_review_requested", reason=reason)
@@ -1475,8 +1489,11 @@ class AnnotationSession:
         if self._closed:
             return
         self._record("job_cancel_requested")
-        if self._encoded is not None:
-            self.engine.backend.release(self._encoded)
+        released: set[str] = set()
+        for encoded in (self._encoded, *getattr(self, "_draft_encoded_states", ())):
+            if encoded is not None and encoded.token not in released:
+                self.engine.backend.release(encoded)
+                released.add(encoded.token)
         self._encoded = None
         self._closed = True
         self._record("session_closed")

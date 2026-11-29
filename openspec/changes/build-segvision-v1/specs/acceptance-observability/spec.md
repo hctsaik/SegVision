@@ -3,6 +3,8 @@
 ### Requirement: [AOB-R001] Annotation sessions shall emit ordered structured events
 Every annotation session SHALL emit ordered machine-readable events for `image_visible`, `roi_drag_started`, `first_roi_locked`, `roi_relocked`, `proposal_started`, `encode_started`, `encode_finished`, `first_candidate_ready`, `all_candidates_ready`, `candidate_selected`, `refine_started`, `refine_finished`, `first_local_edit`, `job_cancel_requested`, `job_cancelled`, `stale_result_rejected`, `required_operation_timeout`, `accept_attempted`, `accept_validation_passed`, `accept_validation_failed`, `needs_review_requested`, `review_save_started`, `review_save_finished`, `review_save_failed`, `commit_started`, `commit_finished`, `save_started`, `save_finished`, `save_failed`, and `next_image`. Events MUST contain session ID, revision, monotonic timestamp, event sequence number, and relevant candidate/job IDs without exposing opaque model tensors. A timeout event MUST identify the timed operation and timeout budget in `details`; it is diagnostic and MUST NOT itself create a final disposition.
 
+If a resumed draft crosses an unverified monotonic-clock origin, the system SHALL preserve the original event timestamps, mark the clock discontinuity and subsequent clock epoch in event details, and keep event sequence order. Such a stream is ineligible for monotonic timing acceptance; it MUST NOT manufacture adjusted timestamps.
+
 #### Scenario: [AOB-R001-S01] Happy-path event sequence
 - **WHEN** a user completes a normal ROI-to-Accept annotation
 - **THEN** the event stream SHALL contain a strictly ordered sequence sufficient to reconstruct proposal, selection, optional edits, validation, commit, save, and navigation
@@ -17,6 +19,8 @@ Every annotation session SHALL emit ordered machine-readable events for `image_v
 
 ### Requirement: [AOB-R002] Time metrics shall use monotonic and non-resettable definitions
 The system SHALL calculate `first_valid_accept_time_ms` and `annotation_time` as the first `accept_validation_passed - first_roi_locked` whenever validation has ever passed, SHALL calculate `decision_time` as the earliest of the first valid Accept validation or explicit Needs Review request minus `first_roi_locked`, and SHALL calculate `within_30_accept` as a final durable accepted disposition with `annotation_time < 30000 ms`. If accepted publication later fails and the user durably chooses Needs Review, the outcome remains non-accepted and `within_30_accept=false`, but the prior validation timing SHALL remain as diagnostic evidence. ROI redraw, Expand ROI, candidate selection, refinement, local editing, invalid Accept attempts, save retry, and review-save retry MUST NOT reset or shorten these durations.
+
+When a verified draft resumes after a monotonic-clock discontinuity, editing, Accept, and Needs Review remain available. The original first-ROI timestamp SHALL be retained, elapsed durations SHALL be null with `measurement_status=not_comparable_clock_discontinuity`, and the outcome MUST NOT count as an under-30-second success or as a measured over-30-second result. Versioned persistence schemas SHALL distinguish this case from comparable timing.
 
 #### Scenario: [AOB-R002-S01] Strict 30-second boundary
 - **WHEN** valid Accept occurs at 29,999 ms, 30,000 ms, and 30,001 ms in controlled-clock runs

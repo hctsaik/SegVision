@@ -65,7 +65,10 @@ def _canonical_specs_sha256(change_dir: Path) -> str:
     ):
         digest.update(path.relative_to(change_dir).as_posix().encode("utf-8"))
         digest.update(b"\n")
-        digest.update(path.read_bytes())
+        # Git may materialize identical tracked Markdown with LF or CRLF.
+        # Hash its UTF-8 text with a single canonical LF line ending so a
+        # checkout's core.autocrlf setting cannot invalidate the same spec.
+        digest.update(path.read_text(encoding="utf-8").encode("utf-8"))
     return digest.hexdigest()
 
 

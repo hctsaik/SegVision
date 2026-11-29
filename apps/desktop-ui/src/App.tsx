@@ -13,6 +13,7 @@ import {
 } from "./region";
 import { DEFAULT_CLASS_ID, useViewStore } from "./store";
 import { uniqueWarnings, warningMessageZh } from "./warnings";
+import { installNativeAppClosePrompt, isNativeAppJobActive } from "./nativeAppClose";
 
 export function operatorMessage(error: unknown): string {
   const raw =
@@ -197,6 +198,7 @@ function Workspace({ client }: { client: HostClient }) {
   const beginItem = useViewStore((s) => s.beginItem);
   const setEngine = useViewStore((s) => s.setEngine);
   const setTool = useViewStore((s) => s.setTool);
+  const tool = useViewStore((s) => s.tool);
   const selectedPromptId = useViewStore((s) => s.selectedPromptId);
   const setSelectedPromptId = useViewStore((s) => s.setSelectedPromptId);
   const setUiError = useViewStore((s) => s.setUiError);
@@ -227,7 +229,7 @@ function Workspace({ client }: { client: HostClient }) {
   const [labelmePreview, setLabelmePreview] = useState<Record<string, unknown> | null>(null);
   const [labelmeCleanupAcknowledged, setLabelmeCleanupAcknowledged] = useState(false);
   const [labelmeReplaceDraft, setLabelmeReplaceDraft] = useState(false);
-  const [promptMoveMode, setPromptMoveMode] = useState(false);
+  const [promptMove, setPromptMove] = useState<{ sessionId: string; pointId: string } | null>(null);
   const [dirtyNavigation, setDirtyNavigation] = useState<{
     itemId: string;
     carriedRoi?: { roi: number[]; classId: string };
@@ -235,7 +237,7 @@ function Workspace({ client }: { client: HostClient }) {
   const [computePhase, setComputePhase] = useState<ComputePhase>("idle");
   const [backendName, setBackendName] = useState<string | null>(null);
   const [elapsed, setElapsed] = useState<number | null>(null);
-  const timerOrigin = useRef<{ session: string; wall: number } | null>(null);
+  const timerOrigin = useRef<{ session: string; wall: number; base: number } | null>(null);
   const currentItem = items.find((item) => item.item_id === currentItemId) ?? null;
   const navigationEpoch = useRef(0);
   const datasetEpoch = useRef(0);
@@ -244,6 +246,7 @@ function Workspace({ client }: { client: HostClient }) {
   const advancingItemRef = useRef(false);
   const mutationQueue = useRef<Promise<void>>(Promise.resolve());
   const outputPickerEpoch = useRef(0);
+  const nativeAppCloseStatus = useRef({ busy: true, draftDirty: true });
   const selectedCandidate = snapshot?.candidates.find(
     (candidate) => candidate.candidate_id === snapshot.selected_candidate_id,
   );
@@ -343,6 +346,16 @@ function Workspace({ client }: { client: HostClient }) {
       window.clearInterval(id);
     };
   }, [applySnapshot, client, snapshot?.job?.job_id, snapshot?.job?.status, snapshot?.protocol_session_id]);
+
+  // A pending move is an explicit action on one prompt in one session.  Do
+  // not let a later selection, tool change, or image inherit that action.
+  useEffect(() => {
+    if (promptMove && (
+      tool !== "prompt-select" ||
+      selectedPromptId !== promptMove.pointId ||
+      snapshot?.protocol_session_id !== promptMove.sessionId
+    )) setPromptMove(null);
+  }, [promptMove, selectedPromptId, snapshot?.protocol_session_id, tool]);
 
   function withSnap(work: (current: Snapshot) => Promise<Snapshot>) {
     const requested = useViewStore.getState().snapshot;
@@ -545,10 +558,30 @@ function Workspace({ client }: { client: HostClient }) {
         await client.sessionsClose(current.protocol_session_id, current.revision);
         if (epoch !== navigationEpoch.current) return;
       }
-      const useDino = useViewStore.getState().dinoPrototype;
+      const listedAsDraft = useViewStore.getState().items.find((item) => item.item_id === itemId)?.status === "draft";
+      const useDino = useViewStore.getState().dinoPrototype && !listedAsDraft;
       if (useDino) setComputePhase("matching-dino");
-      const snap = await client.sessionsCreate(ds, itemId, useDino);
+      let snap = await client.sessionsCreate(ds, itemId, useDino);
       if (epoch !== navigationEpoch.current) return;
+      if ((snap.draft?.resumable && snap.draft.state === "available") || listedAsDraft) {
+        try {
+          if (!client.draftsLoad) throw new Error("無法恢復草稿；請先備份並檢查資料後重試。");
+          const restored = await client.draftsLoad(ds, itemId, undefined, snap.protocol_session_id);
+          const restoredSnapshot = restored.snapshot as Snapshot | undefined;
+          const restoredDraft = restored.draft as { checkpoint?: { version?: unknown } } | undefined;
+          if (!restoredSnapshot || restoredSnapshot.protocol_session_id !== snap.protocol_session_id || restoredDraft?.checkpoint?.version !== 4) {
+            throw new Error("草稿恢復失敗；請先備份並檢查資料後重試。");
+          }
+          if (epoch !== navigationEpoch.current) return;
+          snap = restoredSnapshot;
+          setRoiNote("已恢復先前儲存的草稿。");
+        } catch (error) {
+          // Do not expose a blank editable session when a checkpoint could
+          // not be verified and restored. Closing may autosave a partially
+          // restored session, so leave it isolated until the host stops.
+          throw new Error(`無法恢復草稿。請先備份草稿並檢查原始影像後重試。${operatorMessage(error)}`);
+        }
+      }
       applySnapshot(snap);
       setUiError(snap.last_error ?? null);
       if (snap.prototype?.note) setRoiNote(snap.prototype.note);
@@ -558,6 +591,7 @@ function Workspace({ client }: { client: HostClient }) {
         return;
       }
       setComputePhase("idle");
+      if (snap.draft?.resumable && snap.draft.state === "saved") return;
       if (useDino || !carriedRoi) return;
       const outputGrant = useViewStore.getState().outputGrantId;
       try {
@@ -746,6 +780,8 @@ function Workspace({ client }: { client: HostClient }) {
     if (!current || !client.labelmeExport) return;
     const grant = await ensureOutputGrant();
     if (!grant) return;
+    setUiError(null);
+    setSaveNote(null);
     try {
       const result = await client.labelmeExport(current.protocol_session_id, grant, labelmeCleanupAcknowledged);
       setSaveNote(`LabelMe JSON 已輸出：${String(result.path ?? "完成")}`);
@@ -830,29 +866,51 @@ function Workspace({ client }: { client: HostClient }) {
   const displayedError = uiError ?? snapshot?.last_error ?? null;
   const workflow = snapshot?.workflow_state ?? "NONE";
   const displayedCompute = computePhaseFromJob(computePhase, snapshot?.job);
+  nativeAppCloseStatus.current = {
+    busy:
+      openingDataset ||
+      advancingItem ||
+      displayedCompute !== "idle" ||
+      isNativeAppJobActive(snapshot?.job?.status),
+    draftDirty: snapshot?.draft?.dirty === true,
+  };
+
+  useEffect(
+    () =>
+      installNativeAppClosePrompt(
+        () => nativeAppCloseStatus.current,
+        async () => {
+          const current = useViewStore.getState().snapshot;
+          if (!current || !client.draftsFlush) return false;
+          const flushed = await client.draftsFlush(current.protocol_session_id, current.revision);
+          useViewStore.getState().applySnapshot(flushed);
+          return flushed.draft?.state === "saved" && flushed.draft.dirty !== true;
+        },
+      ),
+    [client],
+  );
 
   useEffect(() => {
     const session = snapshot?.protocol_session_id ?? null;
     const locked = snapshot?.first_roi_locked_at;
-    if (!session || locked == null) {
-      if (timerOrigin.current?.session !== session) {
-        timerOrigin.current = null;
-        setElapsed(null);
-      }
+    const base = snapshot?.annotation_elapsed_seconds;
+    if (!session || locked == null || snapshot?.timing_measurement_status !== "comparable" || typeof base !== "number" || !Number.isFinite(base)) {
+      timerOrigin.current = null;
+      setElapsed(null);
       return;
     }
     if (timerOrigin.current?.session !== session) {
-      timerOrigin.current = { session, wall: Date.now() };
+      timerOrigin.current = { session, wall: Date.now(), base };
     }
     const tick = () => {
       const origin = timerOrigin.current;
       if (!origin) return;
-      setElapsed((Date.now() - origin.wall) / 1000);
+      setElapsed(origin.base + (Date.now() - origin.wall) / 1000);
     };
     tick();
     const id = window.setInterval(tick, 250);
     return () => window.clearInterval(id);
-  }, [snapshot?.protocol_session_id, snapshot?.first_roi_locked_at]);
+  }, [snapshot?.protocol_session_id, snapshot?.first_roi_locked_at, snapshot?.timing_measurement_status, snapshot?.annotation_elapsed_seconds]);
 
   function itemLabel(item: { display_name?: string; image_id?: string; item_id: string }): string {
     if (item.display_name) return item.display_name;
@@ -902,6 +960,9 @@ function Workspace({ client }: { client: HostClient }) {
           >
             {elapsed.toFixed(1)}s
           </span>
+        ) : null}
+        {snapshot?.timing_measurement_status === "not_comparable_clock_discontinuity" ? (
+          <span data-testid="roi-timing-unavailable" className="pill timer-hot">計時不可比較</span>
         ) : null}
         <button className="btn header-btn" data-testid="open-dataset" disabled={openingDataset} onClick={() => void openDataset()}>
           {openingDataset ? "載入資料夾…" : "開啟圖片資料夾"}
@@ -1205,14 +1266,14 @@ function Workspace({ client }: { client: HostClient }) {
           onReturnToSam={() => {
             void returnToSam();
           }}
-          promptMoveMode={promptMoveMode}
+          promptMoveMode={Boolean(promptMove && tool === "prompt-select" && selectedPromptId === promptMove.pointId && snapshot?.protocol_session_id === promptMove.sessionId)}
           onPromptMove={(pointId, x, y) => {
             if (!client.sessionsUpdatePrompt) return;
             void withSnap((current) =>
               client.sessionsUpdatePrompt!(current.protocol_session_id, current.revision, pointId, x, y),
             );
           }}
-          onPromptMoveDone={() => setPromptMoveMode(false)}
+          onPromptMoveDone={() => setPromptMove(null)}
         />
         {!imageUrl && !snapshot?.assets.source_image ? (
           <div className="empty-canvas" data-testid="empty-canvas">
@@ -1408,8 +1469,9 @@ function Workspace({ client }: { client: HostClient }) {
               data-testid="move-prompt"
               disabled={!selectedPrompt?.point_id || !snapshot?.controls.refine || !client.sessionsUpdatePrompt}
               onClick={() => {
-                setPromptMoveMode(true);
+                if (!selectedPrompt?.point_id || !snapshot) return;
                 setTool("prompt-select");
+                setPromptMove({ sessionId: snapshot.protocol_session_id, pointId: selectedPrompt.point_id });
               }}
             >
               移動提示點

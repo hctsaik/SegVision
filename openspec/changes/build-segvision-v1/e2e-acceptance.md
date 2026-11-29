@@ -289,7 +289,7 @@ The semantic validator MUST enforce globally unique case IDs and pytest nodes, e
 
 ### Cross-file hashing and execution rules
 
-- `specs_sha256` MUST be computed by sorting `specs/*/spec.md` by POSIX relative path and, for each file, concatenating `relative_path + "\n" + UTF-8 file bytes`; SHA-256 is taken over the complete concatenation.
+- `specs_sha256` MUST be computed by sorting `specs/*/spec.md` by POSIX relative path and, for each file, concatenating `relative_path + "\n" + canonical UTF-8 text bytes`. Decode each spec as UTF-8 and normalize CRLF and CR line endings to LF before encoding; all other content remains unchanged. SHA-256 is taken over the complete concatenation.
 - GUI cases MUST inject real Qt mouse/key events; direct controller calls cannot satisfy a GUI oracle.
 - Packaging cases use the exact pytest wrapper node listed here; a wrapper MAY invoke PowerShell internally, but `scenario-results.json.test_target` remains the pytest node.
 - Each case writes its oracle result under `cases/<case-id>/`; run-level `scenario-results.json` points to those hashed records.

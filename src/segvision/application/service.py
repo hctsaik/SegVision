@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import threading
+import time
+import os
+import tempfile
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import wraps
 from typing import Any
 
 import numpy as np
@@ -18,7 +22,7 @@ from segvision.adapters.labelme import (
     preview_mask,
     rasterize_labelme,
 )
-from segvision.adapters.png_sidecar import AcceptedStore, ReviewStore
+from segvision.adapters.png_sidecar import AcceptedStore, ReviewStore, _storage_key
 from segvision.application.qa import analyze_mask
 from segvision.core.api import AnnotationSession, SegVisionEngine
 from segvision.core.geometry import reconstruct_full_mask
@@ -61,6 +65,44 @@ class DesktopSession:
     closed: bool = False
     output_root: str | None = None
     prototype_status: dict[str, Any] | None = None
+    mutation_lock: Any = field(default_factory=threading.Lock, repr=False, compare=False)
+
+
+def _exclusive_session_mutation(method):
+    """Admit one mutation per session, including revision check and job startup."""
+    @wraps(method)
+    def guarded(self, session_id, *args, **kwargs):
+        sess = self.get_session(session_id)
+        if not sess.mutation_lock.acquire(blocking=False):
+            raise ProtocolError("validation_failed", "標註操作仍在執行，請等候完成後再操作。")
+        try:
+            if self._sessions.get(session_id) is not sess:
+                raise ProtocolError("not_found", "session not found")
+            return method(self, session_id, *args, **kwargs)
+        finally:
+            sess.mutation_lock.release()
+    return guarded
+
+
+def _exclusive_optional_session_mutation(method):
+    """Protect draft restoration when it replaces an existing session."""
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        session_id = kwargs.get("session_id")
+        if not session_id:
+            return method(self, *args, **kwargs)
+        sess = self.get_session(session_id)
+        if not sess.mutation_lock.acquire(blocking=False):
+            raise ProtocolError("validation_failed", "標註操作仍在執行，請等候完成後再操作。")
+        try:
+            if self._sessions.get(session_id) is not sess:
+                raise ProtocolError("not_found", "session not found")
+            if sess.job_status == "running":
+                raise ProtocolError("validation_failed", "標註計算仍在執行，請等候完成後再操作。")
+            return method(self, *args, **kwargs)
+        finally:
+            sess.mutation_lock.release()
+    return guarded
 
 
 class DesktopApplication:
@@ -242,6 +284,18 @@ class DesktopApplication:
             else None,
         }
         try:
+            from segvision.core.draft_checkpoint import dump_checkpoint, validate_checkpoint_for_save
+
+            if sess.controller is None or sess.workflow_state not in {
+                WorkflowState.PROPOSAL_READY, WorkflowState.REFINED_READY,
+                WorkflowState.LOCAL_EDITING, WorkflowState.MANUAL_EMPTY,
+            }:
+                raise ValueError("only stable annotation states can be saved as resumable drafts")
+            payload["checkpoint"] = dump_checkpoint(
+                core, workflow=sess.workflow_state.value, acknowledged=list(sess.acknowledged),
+                brush_mode=sess.controller._brush_mode,
+            )
+            validate_checkpoint_for_save(core, payload["checkpoint"], full)
             record = self._draft_store(sess).save(
                 dataset_id=sess.dataset_id,
                 item_id=sess.item.item_id,
@@ -323,11 +377,18 @@ class DesktopApplication:
         item = next((i for i in ds.items if i.item_id == item_id), None)
         if item is None:
             raise ProtocolError("not_found", "item not found")
+        status = next(record for record in self.work_status(dataset_id)["items"] if record["item_id"] == item_id)
+        if status["status"] == "conflict-or-corrupt":
+            raise ProtocolError("validation_failed", "既有標註資料損壞或衝突；請先備份並修復後重試。")
         image = read_item_image(item)
         sid = uuid.uuid4().hex
         sess = DesktopSession(sid, dataset_id, item, image, item.class_id)
         self._sessions[sid] = sess
-        if prototype_match:
+        if status["status"] == "draft":
+            # A fresh session must advertise the existing checkpoint before
+            # prototype matching or editing can write another draft.
+            sess.persist["draft"] = {"state": "available", "dirty": False, "resumable": True}
+        if prototype_match and status["status"] != "draft":
             snap = self._match_prototype_and_maybe_lock(sess, request_id)
         else:
             snap = self.snapshot(sid)
@@ -442,6 +503,12 @@ class DesktopApplication:
                 "locked_background": locked_background_token,
             },
             "first_roi_locked_at": first_locked,
+            "timing_measurement_status": core._timing_measurement_status if core is not None else None,
+            "annotation_elapsed_seconds": (
+                max(0.0, time.monotonic() - first_locked)
+                if core is not None and core._timing_measurement_status == "comparable" and first_locked is not None
+                else None
+            ),
             "persist": {key: value for key, value in sess.persist.items() if key != "path"},
             "controls": controls,
             "last_error": sess.last_error,
@@ -458,10 +525,17 @@ class DesktopApplication:
             "qa": sess.persist.get("qa", {"schema_version": 1, "issues": [], "blocking": False}),
         }
 
-    def _require_revision(self, sess: DesktopSession, base_revision: int) -> None:
+    def _require_revision(self, sess: DesktopSession, base_revision: int, *, allow_pending_draft: bool = False) -> None:
         current = sess.core.revision if sess.core is not None else 0
         if int(base_revision) != int(current):
             raise ProtocolError("revision_conflict", "base_revision is not current")
+        if sess.job_status == "running":
+            raise ProtocolError("validation_failed", "標註計算仍在執行，請等候完成後再操作。")
+        if not allow_pending_draft and sess.persist.get("draft", {}).get("state") == "available":
+            raise ProtocolError(
+                "validation_failed",
+                "現有草稿尚無法完整恢復；已保留原始草稿，請先備份並等待支援後再編輯。",
+            )
 
     @staticmethod
     def _history_projection(core: AnnotationSession | None) -> list[dict[str, Any]]:
@@ -501,6 +575,7 @@ class DesktopApplication:
         accepted = AcceptedStore(sess.output_root)
         return accepted, ReviewStore(sess.output_root)
 
+    @_exclusive_session_mutation
     def lock_roi(
         self,
         session_id: str,
@@ -645,6 +720,7 @@ class DesktopApplication:
         )
         return result.value
 
+    @_exclusive_session_mutation
     def propose(self, session_id: str, *, request_id: str, base_revision: int) -> dict[str, Any]:
         cached = self._replay(session_id, request_id)
         if cached is not None:
@@ -659,6 +735,7 @@ class DesktopApplication:
         self._remember(session_id, request_id, snap)
         return snap
 
+    @_exclusive_session_mutation
     def select(
         self,
         session_id: str,
@@ -686,6 +763,7 @@ class DesktopApplication:
         self._remember(session_id, request_id, snap)
         return snap
 
+    @_exclusive_session_mutation
     def refine(
         self,
         session_id: str,
@@ -713,6 +791,7 @@ class DesktopApplication:
         self._remember(session_id, request_id, snap)
         return snap
 
+    @_exclusive_session_mutation
     def delete_prompt(
         self,
         session_id: str,
@@ -742,6 +821,7 @@ class DesktopApplication:
         self._remember(session_id, request_id, snap)
         return snap
 
+    @_exclusive_session_mutation
     def lock_region(
         self,
         session_id: str,
@@ -768,6 +848,7 @@ class DesktopApplication:
         self._remember(session_id, request_id, snap)
         return snap
 
+    @_exclusive_session_mutation
     def unlock_region(
         self,
         session_id: str,
@@ -790,6 +871,7 @@ class DesktopApplication:
         self._remember(session_id, request_id, snap)
         return snap
 
+    @_exclusive_session_mutation
     def start_next_region(
         self, session_id: str, *, request_id: str, base_revision: int
     ) -> dict[str, Any]:
@@ -807,6 +889,7 @@ class DesktopApplication:
         self._remember(session_id, request_id, snap)
         return snap
 
+    @_exclusive_session_mutation
     def edit(
         self,
         session_id: str,
@@ -833,6 +916,7 @@ class DesktopApplication:
         self._remember(session_id, request_id, snap)
         return snap
 
+    @_exclusive_session_mutation
     def undo(self, session_id: str, *, request_id: str, base_revision: int) -> dict[str, Any]:
         cached = self._replay(session_id, request_id)
         if cached is not None:
@@ -857,6 +941,7 @@ class DesktopApplication:
         self._remember(session_id, request_id, snap)
         return snap
 
+    @_exclusive_session_mutation
     def redo(self, session_id: str, *, request_id: str, base_revision: int) -> dict[str, Any]:
         cached = self._replay(session_id, request_id)
         if cached is not None:
@@ -881,6 +966,7 @@ class DesktopApplication:
         self._remember(session_id, request_id, snap)
         return snap
 
+    @_exclusive_session_mutation
     def update_prompt(
         self,
         session_id: str,
@@ -927,6 +1013,7 @@ class DesktopApplication:
             self._draft_stores[dataset.dataset_id] = store
         return store
 
+    @_exclusive_session_mutation
     def draft_flush(self, session_id: str, *, request_id: str, base_revision: int) -> dict[str, Any]:
         cached = self._replay(session_id, request_id)
         if cached is not None:
@@ -938,6 +1025,7 @@ class DesktopApplication:
         self._remember(session_id, request_id, snap)
         return snap
 
+    @_exclusive_optional_session_mutation
     def draft_load(
         self,
         *,
@@ -961,40 +1049,37 @@ class DesktopApplication:
         except Exception as exc:
             raise ProtocolError("validation_failed", str(exc)) from exc
         result: dict[str, Any] = {"dataset_id": dataset_id, "item_id": item_id, "draft": record}
-        # When a caller supplies an open session, restore the verified pair
-        # into that session through the core import path.  The no-session form
-        # remains a read-only loader for resume dialogs and work-queue scans.
+        # Legacy drafts lack the region payloads and undo/redo checkpoints
+        # required for exact recovery; preserve them without importing a mask.
         if session_id:
             sess = self.get_session(session_id)
             if sess.dataset_id != dataset_id or sess.item.item_id != item_id:
                 raise ProtocolError("validation_failed", "draft does not belong to this session")
-            payload = record if isinstance(record, dict) else {}
-            roi = payload.get("roi_xyxy") or [0, 0, sess.image.shape[1], sess.image.shape[0]]
-            if sess.core is None:
-                core = self.engine.start(
-                    sess.image,
-                    sess.item.image_id,
-                    str(payload.get("class_id") or sess.class_id or "Defect"),
-                    roi,
-                    CVRecipe.disabled(str(payload.get("class_id") or sess.class_id or "Defect")),
-                )
-                accepted, review = self._stores(sess)
-                sess.core = core
-                sess.controller = AnnotationController(
-                    core, accepted_store=accepted, review_store=review, actor=self.actor
-                )
-            assert sess.core is not None and sess.controller is not None
-            sess.class_id = str(payload.get("class_id") or sess.class_id or "Defect")
-            sess.core.import_mask(mask)
-            sess.controller.state = WorkflowState.LOCAL_EDITING
-            sess.workflow_state = sess.controller.state
-            sess.persist["draft"] = {
-                "state": "saved",
-                "dirty": False,
-                "resumable": True,
-                "draft_id": record.get("draft_id"),
-                "revision": sess.core.revision,
-            }
+            from segvision.core.draft_checkpoint import restore_checkpoint
+
+            try:
+                class_id = record.get("class_id")
+                if not isinstance(class_id, str) or not class_id:
+                    raise ValueError("draft class is missing")
+                if record.get("protocol_version") != PROTOCOL_VERSION or record.get("image_id") != sess.item.image_id:
+                    raise ValueError("draft protocol or image identity does not match")
+                core, extra = restore_checkpoint(self.engine, sess.image, sess.item.image_id, class_id, record.get("checkpoint"), mask)
+                workflow = WorkflowState(extra["workflow"])
+                if workflow not in {WorkflowState.PROPOSAL_READY, WorkflowState.REFINED_READY,
+                                    WorkflowState.LOCAL_EDITING, WorkflowState.MANUAL_EMPTY}:
+                    raise ValueError("draft workflow state is unsupported")
+                if not isinstance(extra["acknowledged"], list) or any(not isinstance(v, str) for v in extra["acknowledged"]) or type(extra["brush_mode"]) is not bool:
+                    raise ValueError("draft controller state is invalid")
+            except Exception as exc:
+                raise ProtocolError("validation_failed", f"草稿無法完整恢復；原始資料已保留，請先備份並檢查。{exc}") from exc
+            accepted, review = self._stores(sess)
+            controller = AnnotationController(core, accepted_store=accepted, review_store=review, actor=self.actor)
+            controller.state = workflow
+            controller._brush_mode = extra["brush_mode"]
+            sess.core, sess.controller, sess.class_id, sess.workflow_state = core, controller, class_id, workflow
+            sess.acknowledged = extra["acknowledged"]
+            sess.persist["draft"] = {"state": "saved", "dirty": False, "resumable": True,
+                                     "draft_id": record.get("draft_id"), "revision": core.revision}
             result["snapshot"] = self.snapshot(session_id)
         return result
 
@@ -1053,6 +1138,7 @@ class DesktopApplication:
         }
         return preview
 
+    @_exclusive_session_mutation
     def labelme_export(
         self,
         session_id: str,
@@ -1085,9 +1171,24 @@ class DesktopApplication:
         )
         target = __import__("pathlib").Path(output_root) / f"{sess.item.path.stem}.json"
         target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target.with_name(f".{target.name}.tmp")
-        temporary.write_text(__import__("json").dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        __import__("os").replace(temporary, target)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent,
+                                             prefix=f".{target.name}.", suffix=".tmp", delete=False) as stream:
+                temporary = __import__("pathlib").Path(stream.name)
+                stream.write(__import__("json").dumps(document, ensure_ascii=False, indent=2) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            # Link publishes complete bytes atomically and fails if any target
+            # entry exists, including a symlink or a concurrent exporter.
+            os.link(temporary, target)
+        except FileExistsError as exc:
+            raise ProtocolError("validation_failed", "輸出已有同名 LabelMe 標註；請選擇其他資料夾。") from exc
+        except OSError as exc:
+            raise ProtocolError("validation_failed", "無法安全建立 LabelMe 標註；請檢查輸出資料夾或選擇其他位置。") from exc
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
         return {
             "path": target.name,
             "label": document["shapes"][0]["label"] if document["shapes"] else sess.class_id,
@@ -1099,6 +1200,7 @@ class DesktopApplication:
             },
         }
 
+    @_exclusive_session_mutation
     def labelme_import(
         self,
         session_id: str,
@@ -1201,6 +1303,7 @@ class DesktopApplication:
         accepted_ids: set[str] = set()
         review_ids: set[str] = set()
         corrupt_ids: set[str] = set()
+        expected_names = {f"{_storage_key(item.image_id)}.json": item.image_id for item in ds.items}
         accepted_roots = [ds.root / "accepted"]
         configured_output = self._output_roots.get(dataset_id)
         if configured_output:
@@ -1213,30 +1316,24 @@ class DesktopApplication:
             valid_sidecars: set[str] = set()
             for pair in valid_pairs:
                 image_id = str(pair.sidecar.get("image", {}).get("image_id", ""))
-                accepted_ids.add(image_id)
-                valid_sidecars.add(pair.sidecar_path.name)
+                if expected_names.get(pair.sidecar_path.name) == image_id:
+                    accepted_ids.add(image_id)
+                    valid_sidecars.add(pair.sidecar_path.name)
             # Keep corruption visible to the queue instead of silently
             # treating a broken accepted pair as unstarted work.
             for sidecar_path in accepted_root.glob("*.json"):
-                try:
-                    sidecar = __import__("json").loads(sidecar_path.read_text(encoding="utf-8"))
-                    if sidecar.get("status") != "accepted" or sidecar.get("training_eligible") is not True:
-                        continue
-                    image_id = str(sidecar.get("image", {}).get("image_id", ""))
-                    if sidecar_path.name not in valid_sidecars:
+                image_id = expected_names.get(sidecar_path.name)
+                if image_id and sidecar_path.name not in valid_sidecars:
+                    corrupt_ids.add(image_id)
+            review_store = ReviewStore(accepted_root)
+            for sidecar in review_store.review_root.glob("*.json"):
+                image_id = expected_names.get(sidecar.name)
+                if image_id:
+                    side = review_store.load_review(sidecar)
+                    if side is not None and side.get("image_id") == image_id:
+                        review_ids.add(image_id)
+                    else:
                         corrupt_ids.add(image_id)
-                except (OSError, ValueError, TypeError):
-                    # A malformed sidecar has no trustworthy identity.  It is
-                    # still surfaced when a matching item can be inferred from
-                    # its storage key below; do not let it affect other items.
-                    continue
-            for sidecar in (accepted_root / "review").glob("*.json"):
-                try:
-                    side = __import__("json").loads(sidecar.read_text(encoding="utf-8"))
-                    if side.get("status") == "needs_review":
-                        review_ids.add(str(side.get("image", {}).get("image_id", "")))
-                except (OSError, ValueError):
-                    continue
         records: list[dict[str, Any]] = []
         counts = {key: 0 for key in ("unstarted", "draft", "accepted", "needs-review", "save-failed", "conflict-or-corrupt")}
         for item in ds.items:
@@ -1245,12 +1342,12 @@ class DesktopApplication:
             has_invalid = any(not bool(d.get("valid")) for d in drafts)
             if has_invalid or item.image_id in corrupt_ids:
                 status = "conflict-or-corrupt"
-            elif valid_draft:
-                status = "draft"
             elif item.image_id in accepted_ids:
                 status = "accepted"
             elif item.image_id in review_ids:
                 status = "needs-review"
+            elif valid_draft:
+                status = "draft"
             else:
                 status = "unstarted"
             counts[status] += 1
@@ -1277,6 +1374,7 @@ class DesktopApplication:
             "dataset_id": dataset_id,
         }
 
+    @_exclusive_session_mutation
     def reclassify(self, session_id: str, *, request_id: str, base_revision: int, class_id: str) -> dict[str, Any]:
         cached = self._replay(session_id, request_id)
         if cached is not None:
@@ -1330,6 +1428,7 @@ class DesktopApplication:
             raise ProtocolError("validation_failed", "local update package is required")
         return {"verified": False, "reason": "signed release authority is not configured", "path_supplied": True}
 
+    @_exclusive_session_mutation
     def begin_manual_empty(
         self,
         session_id: str,
@@ -1375,6 +1474,7 @@ class DesktopApplication:
         self._remember(session_id, request_id, snap)
         return snap
 
+    @_exclusive_session_mutation
     def expand_roi(self, session_id: str, *, request_id: str, base_revision: int) -> dict[str, Any]:
         cached = self._replay(session_id, request_id)
         if cached is not None:
@@ -1388,6 +1488,7 @@ class DesktopApplication:
         self._remember(session_id, request_id, snap)
         return snap
 
+    @_exclusive_session_mutation
     def acknowledge_warning(
         self, session_id: str, *, request_id: str, base_revision: int, warning_code: str
     ) -> dict[str, Any]:
@@ -1449,6 +1550,7 @@ class DesktopApplication:
         sess.prototype_status = snap["prototype"]
         return snap
 
+    @_exclusive_session_mutation
     def accept(
         self,
         session_id: str,
@@ -1473,13 +1575,50 @@ class DesktopApplication:
             sess.controller.accepted_store = accepted
             sess.controller.review_store = review
         acks = list(dict.fromkeys([*sess.acknowledged, *acknowledge_warnings]))
-        sess.controller.accept(acknowledge_warnings=acks)
+        try:
+            if sess.controller.state == WorkflowState.SAVE_FAILED:
+                sess.controller.retry_save()
+            else:
+                sess.controller.accept(acknowledge_warnings=acks)
+        except Exception as exc:
+            sess.workflow_state = sess.controller.state
+            sess.last_error = str(exc)
+            raise
         sess.workflow_state = sess.controller.state
+        sess.last_error = None
         if sess.controller.state == WorkflowState.ACCEPTED and sess.controller.last_result is not None:
             result = sess.controller.last_result
-            self._draft_store(sess).discard(
+            from segvision.core.draft_checkpoint import restore_checkpoint
+
+            lineage = getattr(sess.core, "_draft_lineage_id", sess.core.session_id)
+            verified: dict[tuple[str, str], bool] = {}
+
+            def same_recoverable_lineage(record: dict[str, Any], mask: np.ndarray) -> bool:
+                checkpoint = record.get("checkpoint")
+                if (not isinstance(checkpoint, dict) or record.get("class_id") != sess.class_id
+                    or record.get("image_id") != sess.item.image_id or record.get("protocol_version") != PROTOCOL_VERSION):
+                    return False
+                digest = checkpoint.get("sha256")
+                if not isinstance(digest, str):
+                    return False
+                key = (digest, __import__("hashlib").sha256(mask.tobytes()).hexdigest())
+                if key in verified:
+                    return verified[key]
+                restored = None
+                try:
+                    restored, _ = restore_checkpoint(self.engine, sess.image, sess.item.image_id, sess.class_id, checkpoint, mask)
+                    verified[key] = getattr(restored, "_draft_lineage_id", None) == lineage
+                except Exception:  # Invalid or incompatible checkpoints must remain untouched.
+                    verified[key] = False
+                finally:
+                    if restored is not None:
+                        restored.close()
+                return verified[key]
+
+            self._draft_store(sess).discard_resumable(
                 dataset_id=sess.dataset_id,
                 item_id=sess.item.item_id,
+                checkpoint_validator=same_recoverable_lineage,
             )
             sess.persist = {
                 "kind": "accepted",
@@ -1511,6 +1650,7 @@ class DesktopApplication:
         self._remember(session_id, request_id, snap)
         return snap
 
+    @_exclusive_session_mutation
     def needs_review(
         self,
         session_id: str,
@@ -1541,12 +1681,13 @@ class DesktopApplication:
         self._remember(session_id, request_id, snap)
         return snap
 
+    @_exclusive_session_mutation
     def close(self, session_id: str, *, request_id: str, base_revision: int) -> dict[str, Any]:
         cached = self._replay(session_id, request_id)
         if cached is not None:
             return cached
         sess = self.get_session(session_id)
-        self._require_revision(sess, base_revision)
+        self._require_revision(sess, base_revision, allow_pending_draft=True)
         if sess.core is not None:
             sess.core.close()
         sess.closed = True
@@ -1580,8 +1721,11 @@ class DesktopApplication:
             raise ProtocolError("not_found", "job not found")
         if job.session_id != session_id:
             raise ProtocolError("not_found", "job does not belong to session")
-        job.token.cancel()
         sess = self._sessions.get(session_id)
-        if sess is not None:
+        if sess is None or sess.job_id != job_id or sess.job_status != "running":
+            raise ProtocolError("validation_failed", "job is no longer active")
+        if not self.jobs.cancel(job):
+            raise ProtocolError("validation_failed", "running model work cannot be cancelled safely")
+        if sess.job_id == job_id:
             sess.job_status = "cancelled"
         return {"job_id": job_id, "status": "cancelled"}

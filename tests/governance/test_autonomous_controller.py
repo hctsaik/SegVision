@@ -5,7 +5,7 @@ import pytest
 
 from segvision.acceptance.contracts import validate_contracts
 from segvision.acceptance.evidence import validate_evidence
-from segvision.acceptance.state import validate_state
+from segvision.acceptance.state import bootstrap_state, validate_state
 from segvision.core.errors import ContractValidationError
 
 
@@ -45,9 +45,10 @@ def test_gov_resume():
     )
 
 
-def test_gov_ownership():
-    root = Path("evidence/execution-state.json")
-    assert root.is_file() and root.parent.name == "evidence"
+def test_gov_ownership(tmp_path):
+    state_path = tmp_path / "evidence" / "execution-state.json"
+    bootstrap_state("sv-20260828T000000Z-00000000", output=state_path)
+    assert state_path.is_file() and state_path.parent.name == "evidence"
 
 
 def test_gov_evidence():

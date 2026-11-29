@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .common import hashed_path, maintained_tree_hash, repo_root, sha256_bytes, sha256_file
+from .common import hashed_path, maintained_tree_hash, repo_root, sha256_bytes, sha256_file, source_identity
 
 
 def _now() -> str:
@@ -163,9 +163,7 @@ def build_evidence(
         "domain_inputs_manifest_sha256": None,
         "dependency_checkpoints": [],
         "source": {
-            "revision": None,
-            "dirty_paths": [],
-            "file_tree_sha256": maintained_tree_hash(root),
+            **source_identity(root),
             "openspec_sha256": _openspec_hash(change_dir),
         },
         "environment": {

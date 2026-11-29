@@ -993,6 +993,8 @@ components:
             locked_foreground: { type: ["string", "null"] }
             locked_background: { type: ["string", "null"] }
         first_roi_locked_at: { type: ["number", "null"] }
+        timing_measurement_status: { enum: ["comparable", "not_comparable_clock_discontinuity", null] }
+        annotation_elapsed_seconds: { type: ["number", "null"], minimum: 0 }
         persist:
           type: object
           additionalProperties: true

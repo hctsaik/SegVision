@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "change_id": "build-segvision-v1",
-  "specs_sha256": "75325985d1a46885586b5f1992ea664798ba8d3dc32690c05f7f8c88b6db12d0",
+  "specs_sha256": "8ee5ce8ed16d976d7e6bf1839af672ccb1306a6a4f92480e5a12d2818e887ee0",
   "entries": [
     {
       "capability": "acceptance-observability",

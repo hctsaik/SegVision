@@ -92,6 +92,8 @@ def validate_event_stream(
             raise ValueError("event stream mixes session identities")
         if event.sequence != previous_sequence + 1:
             raise ValueError("event sequence is not contiguous")
+        if event.details.get("clock_discontinuity") is True or event.details.get("timing_clock_epoch", 0) != 0:
+            raise ValueError("clock-discontinuous event stream is not comparable for timing acceptance")
         if event.monotonic_ns < previous_time:
             raise ValueError("event timestamps must be monotonic")
         previous_sequence = event.sequence

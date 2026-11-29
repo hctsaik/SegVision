@@ -65,6 +65,6 @@ python -m segvision.acceptance validate-state --state evidence\execution-state.j
 9. blocked and passed evidence satisfy their conditional requirements;
 10. no mandatory test, threshold, actor provenance, or external authority is fabricated or omitted.
 
-The canonical `specs_sha256` is SHA-256 over a byte stream formed by sorting every `specs/*/spec.md` by POSIX relative path and appending, for each file, `relative_path + "\n" + UTF-8 file bytes`.
+The canonical `specs_sha256` is SHA-256 over a byte stream formed by sorting every `specs/*/spec.md` by POSIX relative path and appending, for each file, `relative_path + "\n" + canonical UTF-8 text bytes`. Decode as UTF-8 and normalize CRLF and CR line endings to LF before encoding; do not change any other content.
 
 All implementation tasks intentionally begin unchecked. These authoring artifacts are plans and contracts, not evidence that SegVision has already been implemented or accepted.

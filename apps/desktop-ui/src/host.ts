@@ -39,6 +39,8 @@ export type Snapshot = {
     locked_background?: string | null;
   };
   first_roi_locked_at?: number | null;
+  timing_measurement_status?: "comparable" | "not_comparable_clock_discontinuity" | null;
+  annotation_elapsed_seconds?: number | null;
   persist?: { kind?: string; training_eligible?: boolean };
   controls: Record<string, boolean>;
   last_error?: string | null;
@@ -63,7 +65,7 @@ export type Snapshot = {
       parameters?: Record<string, unknown>;
     }>;
   };
-  draft?: { state?: string; dirty?: boolean; error?: string | null };
+  draft?: { state?: string; dirty?: boolean; resumable?: boolean; error?: string | null };
   qa?: { schema_version?: number; issues?: Array<{ code: string; severity: string; message: string; bbox?: number[] }>; blocking?: boolean };
 };
 
@@ -348,6 +350,11 @@ export function createE2EHost(baseUrl: string, secret: string, datasetPath: stri
         label_mapping: labelMapping,
         decision,
       }),
+    draftsLoad: (datasetId, itemId, draftId, sessionId) =>
+      post("/v1/drafts/load", {
+        dataset_id: datasetId, item_id: itemId, draft_id: draftId ?? null, session_id: sessionId ?? null,
+        base_revision: 0,
+      }),
     draftsFlush: (sessionId, base) => post("/v1/drafts/flush", { session_id: sessionId, base_revision: base }),
     draftsDiscard: (datasetId, itemId, draftId) => post("/v1/drafts/discard", { dataset_id: datasetId, item_id: itemId, draft_id: draftId }),
     sessionsManualEmpty: (sessionId, base, roi = null) =>
@@ -610,6 +617,7 @@ export function createCimShellHost(baseUrl: string, secret: string): HostClient 
     labelmePreview: (sessionId) => live().labelmePreview!(sessionId),
     labelmeExport: (sessionId, outputGrantId, acknowledgeCleanup) => live().labelmeExport!(sessionId, outputGrantId, acknowledgeCleanup),
     labelmeImport: (sessionId, document, labelMapping, decision) => live().labelmeImport!(sessionId, document, labelMapping, decision),
+    draftsLoad: (datasetId, itemId, draftId, sessionId) => live().draftsLoad!(datasetId, itemId, draftId, sessionId),
     draftsFlush: (sessionId, base) => live().draftsFlush!(sessionId, base),
     draftsDiscard: (datasetId, itemId, draftId) => live().draftsDiscard!(datasetId, itemId, draftId),
     sessionsManualEmpty: (sessionId, base, roi) => live().sessionsManualEmpty(sessionId, base, roi),

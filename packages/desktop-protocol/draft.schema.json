@@ -13,7 +13,17 @@
     "protocol_version": {"const": "1.1"},
     "revision": {"type": "integer", "minimum": 0},
     "class_id": {"type": "string", "minLength": 1},
-    "mask": {"type": "object", "required": ["path", "sha256", "height", "width"], "additionalProperties": true}
+    "mask": {"type": "object", "required": ["path", "sha256", "height", "width"], "additionalProperties": true},
+    "checkpoint": {
+      "type": "object",
+      "required": ["version", "sha256", "state"],
+      "properties": {
+        "version": {"const": 4},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "state": {"type": "object", "required": ["type", "items"], "properties": {"type": {"const": "dict"}, "items": {"type": "object"}}, "additionalProperties": false}
+      },
+      "additionalProperties": false
+    }
   },
   "additionalProperties": true
 }

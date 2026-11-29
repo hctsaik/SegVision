@@ -98,6 +98,171 @@ def test_unknown_operation(client: TestClient):
     assert r.json()["code"] == "unsupported_operation"
 
 
+def test_cancel_running_or_old_job_never_marks_current_work_cancelled(client: TestClient):
+    from threading import Event
+    from types import SimpleNamespace
+    from segvision.runtime.jobs import Job
+
+    application = client.app.state.application
+    started, release = Event(), Event()
+    running = Job('synthetic-session', 0, 'proposal')
+    previous = Job('synthetic-session', 0, 'proposal')
+    session = SimpleNamespace(job_id='current-job', job_status='running')
+    application._sessions['synthetic-session'] = session
+    application._tokens.update({'current-job': running, 'old-job': previous})
+    def work(_token):
+        started.set()
+        assert release.wait(5)
+        return 'done'
+    future = application.jobs.submit(running, work)
+    try:
+        assert started.wait(5)
+        for job_id in ('old-job', 'current-job'):
+            response = client.post(f'/v1/jobs/{job_id}/cancel', headers=HEADERS,
+                json={'protocol_version': '1.1', 'request_id': _rid(),
+                      'session_id': 'synthetic-session', 'job_id': job_id})
+            assert response.status_code != 200
+            assert response.json()['code'] == 'validation_failed'
+            assert session.job_status == 'running'
+            assert not running.token.cancelled
+        release.set()
+        assert future.result(timeout=5).value == 'done'
+    finally:
+        release.set()
+        application.jobs.shutdown()
+        application._sessions.pop('synthetic-session', None)
+
+
+def test_cancel_queued_job_reports_cancelled_without_running_it(client: TestClient):
+    from threading import Event
+    from types import SimpleNamespace
+    from segvision.runtime.jobs import Job
+
+    application = client.app.state.application
+    started, release = Event(), Event()
+    blocker = Job('other-session', 0, 'proposal')
+    queued = Job('synthetic-session', 0, 'proposal')
+    session = SimpleNamespace(job_id='queued-job', job_status='running')
+    application._sessions['synthetic-session'] = session
+    application._tokens['queued-job'] = queued
+    def work(_token):
+        started.set()
+        assert release.wait(5)
+    active = application.jobs.submit(blocker, work)
+    invoked = []
+    try:
+        assert started.wait(5)
+        waiting = application.jobs.submit(queued, lambda _: invoked.append(True))
+        response = client.post('/v1/jobs/queued-job/cancel', headers=HEADERS,
+            json={'protocol_version': '1.1', 'request_id': _rid(),
+                  'session_id': 'synthetic-session', 'job_id': 'queued-job'})
+        assert response.status_code == 200
+        assert response.json()['status'] == 'cancelled' and session.job_status == 'cancelled'
+        release.set()
+        active.result(timeout=5)
+        assert waiting.result(timeout=5).error is not None
+        assert not invoked
+    finally:
+        release.set()
+        application.jobs.shutdown()
+        application._sessions.pop('synthetic-session', None)
+
+
+def test_close_during_running_proposal_keeps_session_and_result(client: TestClient, dataset: Path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from segvision.gui.controller import AnnotationController
+
+    opened = _open(client, dataset)
+    item = client.get(f"/v1/datasets/{opened['dataset_id']}/items", headers=HEADERS).json()['items'][0]
+    created = client.post('/v1/sessions', headers=HEADERS, json={
+        'protocol_version': '1.1', 'request_id': _rid(), 'base_revision': 0,
+        'dataset_id': opened['dataset_id'], 'item_id': item['item_id'],
+    }).json()
+    sid = created['protocol_session_id']
+    started, release = Event(), Event()
+    original = AnnotationController.lock_roi
+    def delayed(controller):
+        started.set()
+        assert release.wait(10)
+        return original(controller)
+    monkeypatch.setattr(AnnotationController, 'lock_roi', delayed)
+    headers = {**HEADERS, 'X-SegVision-Resolved-Path': str(dataset)}
+    request = {'protocol_version': '1.1', 'request_id': _rid(), 'session_id': sid,
+               'base_revision': 0, 'class_id': 'part', 'roi_xyxy': [10, 8, 38, 36]}
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(client.post, f'/v1/sessions/{sid}/lock-roi', headers=headers, json=request)
+        try:
+            assert started.wait(10)
+            current_revision = client.app.state.application._sessions[sid].core.revision
+            close = client.post(f'/v1/sessions/{sid}/close', headers=HEADERS,
+                json={'protocol_version': '1.1', 'request_id': _rid(), 'session_id': sid, 'base_revision': current_revision})
+            assert close.status_code != 200
+            assert close.json()['code'] == 'validation_failed'
+            assert sid in client.app.state.application._sessions
+            undo = client.post(f'/v1/sessions/{sid}/undo', headers=HEADERS,
+                json={'protocol_version': '1.1', 'request_id': _rid(), 'session_id': sid, 'base_revision': current_revision})
+            assert undo.status_code != 200
+            assert undo.json()['code'] == 'validation_failed'
+        finally:
+            release.set()
+        result = future.result(timeout=10)
+        assert result.status_code == 200, result.text
+        assert result.json()['job']['status'] == 'completed'
+        assert result.json()['candidates']
+
+
+def test_close_cannot_enter_between_revision_check_and_job_start(client: TestClient, dataset: Path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    opened = _open(client, dataset)
+    item = client.get(f"/v1/datasets/{opened['dataset_id']}/items", headers=HEADERS).json()['items'][0]
+    created = client.post('/v1/sessions', headers=HEADERS, json={
+        'protocol_version': '1.1', 'request_id': _rid(), 'base_revision': 0,
+        'dataset_id': opened['dataset_id'], 'item_id': item['item_id'],
+    }).json()
+    sid = created['protocol_session_id']
+    second = client.post('/v1/sessions', headers=HEADERS, json={
+        'protocol_version': '1.1', 'request_id': _rid(), 'base_revision': 0,
+        'dataset_id': opened['dataset_id'], 'item_id': item['item_id'],
+    }).json()['protocol_session_id']
+    application = client.app.state.application
+    started, release = Event(), Event()
+    original = application._require_revision
+    def delayed(*args, **kwargs):
+        original(*args, **kwargs)
+        if not started.is_set():
+            started.set()
+            assert release.wait(10)
+    monkeypatch.setattr(application, '_require_revision', delayed)
+    headers = {**HEADERS, 'X-SegVision-Resolved-Path': str(dataset)}
+    request = {'protocol_version': '1.1', 'request_id': _rid(), 'session_id': sid,
+               'base_revision': 0, 'class_id': 'part', 'roi_xyxy': [10, 8, 38, 36]}
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(client.post, f'/v1/sessions/{sid}/lock-roi', headers=headers, json=request)
+        try:
+            assert started.wait(10)
+            close = client.post(f'/v1/sessions/{sid}/close', headers=HEADERS,
+                json={'protocol_version': '1.1', 'request_id': _rid(), 'session_id': sid, 'base_revision': 0})
+            assert close.status_code != 200
+            assert close.json()['code'] == 'validation_failed'
+            assert sid in application._sessions
+            restore = client.post('/v1/drafts/load', headers=HEADERS, json={
+                'protocol_version': '1.1', 'request_id': _rid(), 'base_revision': 0,
+                'dataset_id': opened['dataset_id'], 'item_id': item['item_id'], 'session_id': sid,
+            })
+            assert restore.status_code != 200 and restore.json()['code'] == 'validation_failed'
+            unrelated = client.post(f'/v1/sessions/{second}/close', headers=HEADERS,
+                json={'protocol_version': '1.1', 'request_id': _rid(), 'session_id': second, 'base_revision': 0})
+            assert unrelated.status_code == 200, unrelated.text
+        finally:
+            release.set()
+        result = future.result(timeout=10)
+        assert result.status_code == 200, result.text
+        assert result.json()['candidates']
+
+
 def test_control_plane_rejects_base64_image(client: TestClient):
     r = client.post(
         "/v1/sessions",
@@ -201,6 +366,91 @@ def test_work_status_reloads_accepted_output_root_after_service_restart(
         assert after["items"][0]["status"] == "accepted"
 
 
+@pytest.mark.parametrize("location", ["accepted", "review"])
+@pytest.mark.parametrize("content", [b"null", b"[]", b"{}", b"{broken", b'{"status":"accepted","training_eligible":true,"mask":null}'])
+def test_corrupt_accepted_sidecar_is_reported_and_cannot_be_opened(
+    client: TestClient, dataset: Path, tmp_path: Path, content: bytes, location: str
+):
+    Image.fromarray(np.zeros((40, 50, 3), dtype=np.uint8)).save(dataset / "other.png")
+    (dataset / "manifest.json").write_text(
+        json.dumps({"class_id": "part", "items": ["part.png", "other.png"]}), encoding="utf-8"
+    )
+    output = tmp_path / "separate-output"
+    output.mkdir()
+    corrupt = output / ("review/part.json" if location == "review" else "part.json")
+    corrupt.parent.mkdir(parents=True, exist_ok=True)
+    corrupt.write_bytes(content)
+    opened = _open(client, dataset)
+    dataset_id = opened["dataset_id"]
+    status = client.get(
+        f"/v1/datasets/{dataset_id}/work-status",
+        headers={**HEADERS, "X-SegVision-Output-Path": str(output)},
+    )
+    assert status.status_code == 200, status.text
+    items = {item["image_id"]: item for item in status.json()["items"]}
+    assert items["part"]["status"] == "conflict-or-corrupt"
+    assert items["other"]["status"] == "unstarted"
+    result = client.post(
+        "/v1/sessions", headers=HEADERS,
+        json={"protocol_version": "1.1", "request_id": _rid(), "base_revision": 0,
+              "dataset_id": dataset_id, "item_id": items["part"]["item_id"]},
+    )
+    assert result.status_code == 400
+    assert result.json()["code"] == "validation_failed"
+    assert "修復" in result.json()["message"]
+    assert corrupt.read_bytes() == content
+
+
+def test_valid_review_sidecar_is_visible_after_restart(dataset: Path, tmp_path: Path):
+    from segvision.adapters.png_sidecar import ReviewStore
+    from segvision.core.types import ReviewResult
+
+    output = tmp_path / "separate-output"
+    store = ReviewStore(output)
+    store.save_review(ReviewResult(session_id="test", revision=1, image_id="part", class_id="part", policy_id="policy", reason="review"), actor="scripted_test")
+    with TestClient(create_app(secret=SECRET, actor="scripted_test")) as restarted:
+        opened = _open(restarted, dataset)
+        status = restarted.get(f"/v1/datasets/{opened['dataset_id']}/work-status", headers={**HEADERS, "X-SegVision-Output-Path": str(output)})
+        assert status.status_code == 200, status.text
+        assert status.json()["items"][0]["status"] == "needs-review"
+
+
+def test_corrupt_review_draft_is_reported_without_modifying_sidecar(dataset: Path, tmp_path: Path):
+    from segvision.adapters.png_sidecar import ReviewStore
+    from segvision.core.types import ReviewResult
+
+    output = tmp_path / "separate-output"
+    store = ReviewStore(output)
+    path = store.save_review(ReviewResult(session_id="test", revision=1, image_id="part", class_id="part", policy_id="policy", reason="review", draft_mask=np.ones((1, 1), dtype=bool)), actor="scripted_test")
+    original = path.read_bytes()
+    draft_name = json.loads(original)["draft"]["filename"]
+    (path.parent / draft_name).write_bytes(b"corrupt draft")
+    with TestClient(create_app(secret=SECRET, actor="scripted_test")) as restarted:
+        opened = _open(restarted, dataset)
+        status = restarted.get(f"/v1/datasets/{opened['dataset_id']}/work-status", headers={**HEADERS, "X-SegVision-Output-Path": str(output)})
+        assert status.status_code == 200, status.text
+        assert status.json()["items"][0]["status"] == "conflict-or-corrupt"
+    assert path.read_bytes() == original
+
+
+def test_missing_accepted_schema_reports_repair_without_changing_data(client: TestClient, dataset: Path, tmp_path: Path, monkeypatch):
+    from dataclasses import replace
+    import segvision.adapters.png_sidecar as persistence
+    from tests.e2e.test_persistence_faults import committed
+
+    output = tmp_path / "separate-output"
+    pair = persistence.AcceptedStore(output).save(replace(committed(), image_id="part"))
+    before = pair.sidecar_path.read_bytes()
+    original_schema_path = persistence._schema_path
+    monkeypatch.setattr(persistence, "_schema_path", lambda name: tmp_path / "missing-schema" if name == "accepted-sidecar.schema.json" else original_schema_path(name))
+    opened = _open(client, dataset)
+    status = client.get(f"/v1/datasets/{opened['dataset_id']}/work-status", headers={**HEADERS, "X-SegVision-Output-Path": str(output)})
+    assert status.status_code == 400
+    assert status.json()["code"] == "validation_failed"
+    assert "修復應用程式" in status.json()["message"]
+    assert pair.sidecar_path.read_bytes() == before
+
+
 def test_asset_token_rejects_path_traversal(client: TestClient):
     r = client.get("/v1/assets/..%2Fetc%2Fpasswd", headers=HEADERS)
     assert r.json()["code"] in {"unauthorized", "not_found"}
@@ -274,6 +524,43 @@ def test_two_point_work_area_can_start_manual_brush_before_sam(client: TestClien
     )
     assert edited.status_code == 200, edited.text
     assert edited.json()["workflow_state"] == "LOCAL_EDITING"
+
+
+def test_accept_can_retry_after_output_lock_is_released(client: TestClient, dataset: Path, tmp_path: Path):
+    from segvision.adapters.png_sidecar import _storage_key
+    opened = _open(client, dataset)
+    item = client.get(f"/v1/datasets/{opened['dataset_id']}/items", headers=HEADERS).json()['items'][0]
+    created = client.post('/v1/sessions', headers=HEADERS, json={
+        'protocol_version': '1.1', 'request_id': _rid(), 'base_revision': 0,
+        'dataset_id': opened['dataset_id'], 'item_id': item['item_id'],
+    }).json()
+    sid = created['protocol_session_id']
+    out = tmp_path / 'retry-output'
+    out.mkdir()
+    headers = {**HEADERS, 'X-SegVision-Resolved-Path': str(dataset), 'X-SegVision-Output-Path': str(out)}
+    locked = client.post(f'/v1/sessions/{sid}/lock-roi', headers=headers, json={
+        'protocol_version': '1.1', 'request_id': _rid(), 'base_revision': 0,
+        'class_id': 'part', 'roi_xyxy': [10, 8, 38, 36],
+    })
+    assert locked.status_code == 200, locked.text
+    snap = locked.json()
+    original_candidate = snap['selected_candidate_id']
+    lock = out / f".{_storage_key(item['image_id'])}.accept.lock"
+    lock.write_bytes(b'held by another save')
+    def attempt():
+        return client.post(f'/v1/sessions/{sid}/accept', headers=headers, json={
+            'protocol_version': '1.1', 'request_id': _rid(), 'base_revision': snap['revision'],
+            'acknowledge_warnings': [w['code'] for w in snap['warnings']],
+        })
+    failure = attempt()
+    assert failure.status_code != 200
+    assert lock.read_bytes() == b'held by another save'
+    lock.unlink()  # This test owns the synthetic lock; the other save has finished.
+    retry = attempt()
+    assert retry.status_code == 200, retry.text
+    assert retry.json()['workflow_state'] == 'ACCEPTED'
+    assert retry.json()['selected_candidate_id'] == original_candidate
+    assert len(list(out.glob('*.json'))) == 1
 
 
 def test_annotation_loop_select_refine_edit_accept(client: TestClient, dataset: Path, tmp_path: Path):

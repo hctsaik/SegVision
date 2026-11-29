@@ -83,6 +83,119 @@ describe("App", () => {
     vi.unstubAllGlobals();
   });
 
+  it("restores an existing draft before exposing an editable session", async () => {
+    useViewStore.setState({ snapshot: null, grantId: null, datasetId: null, items: [], currentItemId: null, uiError: null });
+    const pending = snap({ workflow_state: "IMAGE_OPEN", candidates: [], draft: { state: "available", resumable: true, dirty: false } });
+    const restored = snap({ workflow_state: "LOCAL_EDITING", draft: { state: "saved", resumable: true, dirty: false } });
+    const client = host(pending);
+    const response = deferred<Record<string, unknown>>();
+    client.draftsLoad = vi.fn(() => response.promise);
+    render(<App host={client} />);
+    await userEvent.click(screen.getByTestId("open-dataset"));
+    await userEvent.click(screen.getByText("part.png"));
+    await waitFor(() => expect(client.draftsLoad).toHaveBeenCalledWith("d", "i1", undefined, "s1"));
+    expect(useViewStore.getState().snapshot).toBeNull();
+    await act(async () => response.resolve({ snapshot: restored, draft: { checkpoint: { version: 4 } } }));
+    await waitFor(() => expect(useViewStore.getState().snapshot?.workflow_state).toBe("LOCAL_EDITING"));
+    expect(screen.getByText("已恢復先前儲存的草稿。")).toBeVisible();
+  });
+
+  it("leaves a failed draft restore non-editable and reports the error", async () => {
+    useViewStore.setState({ snapshot: null, grantId: null, datasetId: null, items: [], currentItemId: null, uiError: null });
+    const pending = snap({ workflow_state: "IMAGE_OPEN", candidates: [], draft: { state: "available", resumable: true, dirty: false } });
+    const client = host(pending);
+    client.draftsLoad = vi.fn(async () => { throw new Error("草稿來源已變更，請先備份並檢查。"); });
+    render(<App host={client} />);
+    await userEvent.click(screen.getByTestId("open-dataset"));
+    await userEvent.click(screen.getByText("part.png"));
+    expect(await screen.findByTestId("operation-error")).toHaveTextContent("草稿來源已變更");
+    expect(useViewStore.getState().snapshot).toBeNull();
+    expect(client.sessionsClose).not.toHaveBeenCalled();
+  });
+
+  it("rejects a mask-only response from an older sidecar even if its session omits draft state", async () => {
+    useViewStore.setState({ snapshot: null, grantId: null, datasetId: null, items: [], currentItemId: null, uiError: null });
+    const client = host(snap({ workflow_state: "IMAGE_OPEN", candidates: [] }));
+    client.datasetsListItems = vi.fn(async () => ({ items: [{ item_id: "i1", image_id: "part", display_name: "part.png", class_id: "part", status: "draft" as const }], next_cursor: null }));
+    client.draftsLoad = vi.fn(async () => ({ snapshot: snap({ workflow_state: "LOCAL_EDITING" }), draft: {} }));
+    render(<App host={client} />);
+    await userEvent.click(screen.getByTestId("open-dataset"));
+    expect(await screen.findByTestId("operation-error")).toHaveTextContent("草稿恢復失敗");
+    expect(useViewStore.getState().snapshot).toBeNull();
+  });
+
+  it("shows an explicit timing-unavailable state after a clock discontinuity", async () => {
+    useViewStore.setState({ snapshot: null, grantId: null, datasetId: null, items: [], currentItemId: null, uiError: null });
+    const client = host(snap({ first_roi_locked_at: 999, timing_measurement_status: "not_comparable_clock_discontinuity", annotation_elapsed_seconds: null }));
+    render(<App host={client} />);
+    await userEvent.click(screen.getByTestId("open-dataset"));
+    expect(await screen.findByTestId("roi-timing-unavailable")).toHaveTextContent("計時不可比較");
+    expect(screen.queryByTestId("roi-timer")).toBeNull();
+  });
+
+  it("flushes a dirty draft before replying to the NativeApp close request", async () => {
+    const originalDescriptors = new Map<PropertyKey, PropertyDescriptor | undefined>([
+      ["parent", Object.getOwnPropertyDescriptor(window, "parent")],
+      ["cimHost", Object.getOwnPropertyDescriptor(window, "cimHost")],
+      ["confirm", Object.getOwnPropertyDescriptor(window, "confirm")],
+    ]);
+    const parent = { postMessage: vi.fn() };
+    const confirm = vi.fn(() => true);
+    Object.defineProperty(window, "parent", { configurable: true, value: parent });
+    Object.defineProperty(window, "cimHost", { configurable: true, value: { chooseFile: vi.fn() } });
+    Object.defineProperty(window, "confirm", { configurable: true, value: confirm });
+    const restoreWindow = () => {
+      for (const [key, descriptor] of originalDescriptors) {
+        if (descriptor) Object.defineProperty(window, key, descriptor);
+        else Reflect.deleteProperty(window, key);
+      }
+    };
+
+    useViewStore.setState({
+      snapshot: snap({ draft: { state: "dirty", dirty: true } }),
+      grantId: null,
+      datasetId: null,
+      items: [],
+      currentItemId: null,
+      uiError: null,
+      outputGrantId: null,
+      outputDisplayName: null,
+    });
+    const client = host(snap());
+    client.draftsFlush = vi.fn(async () => snap({
+      revision: 2,
+      draft: { state: "saved", dirty: false },
+    }));
+
+    const view = render(<App host={client} />);
+    try {
+      await waitFor(() => {
+        expect(parent.postMessage).toHaveBeenCalledWith(
+          { type: "NATIVEAPP_READY", capabilities: ["close_prompt"] },
+          "*",
+        );
+      });
+      const request = new MessageEvent("message", {
+        source: parent as unknown as MessageEventSource,
+        origin: "file://",
+        data: { type: "NATIVEAPP_CLOSE_REQUEST", request_id: "close-dirty" },
+      });
+      await act(async () => window.dispatchEvent(request));
+
+      await waitFor(() => {
+        expect(parent.postMessage).toHaveBeenCalledWith(
+          { type: "NATIVEAPP_CLOSE_RESULT", request_id: "close-dirty", allow: true },
+          "*",
+        );
+      });
+      expect(confirm).toHaveBeenCalledWith(expect.stringContaining("尚未保存"));
+      expect(client.draftsFlush).toHaveBeenCalledWith("s1", 1);
+    } finally {
+      view.unmount();
+      restoreWindow();
+    }
+  });
+
   it("converts full-image brush samples into crop coordinates", () => {
     expect(
       strokePointsToCrop(
@@ -161,6 +274,32 @@ describe("App", () => {
     await waitFor(() => expect(screen.getByTestId("item-status-i1")).toHaveTextContent("accepted"));
     expect(client.datasetsWorkStatus).toHaveBeenCalledWith("d");
     expect(screen.getByTestId("work-progress")).toHaveTextContent("已接受 1");
+  });
+
+  it("shows corrupt work separately and displays the recovery error on open", async () => {
+    useViewStore.setState({ snapshot: null, grantId: null, datasetId: null, items: [], currentItemId: null, uiError: null, outputGrantId: null, outputDisplayName: null });
+    const client = host(snap({ workflow_state: "IMAGE_OPEN", revision: 0, candidates: [] }));
+    client.datasetsOpen = vi.fn(async () => ({ dataset_id: "d", class_id: "part", item_count: 2 }));
+    client.datasetsListItems = vi.fn(async () => ({ items: [
+      { item_id: "i1", image_id: "safe", display_name: "safe.png", class_id: "part" },
+      { item_id: "i2", image_id: "broken", display_name: "broken.png", class_id: "part" },
+    ], next_cursor: null }));
+    client.datasetsWorkStatus = vi.fn(async () => ({ dataset_id: "d", items: [
+      { item_id: "i1", status: "unstarted" as const },
+      { item_id: "i2", status: "conflict-or-corrupt" as const },
+    ], counts: { unstarted: 1, "conflict-or-corrupt": 1 }, total: 2 }));
+    client.sessionsCreate = vi.fn(async (_dataset, item) => {
+      if (item === "i2") throw new Error("既有標註資料損壞或衝突；請先備份並修復後重試。");
+      return snap({ workflow_state: "IMAGE_OPEN", revision: 0, candidates: [] });
+    });
+    render(<App host={client} />);
+    await userEvent.click(screen.getByTestId("open-dataset"));
+    await userEvent.click(screen.getByTestId("choose-output"));
+    await waitFor(() => expect(screen.getByTestId("item-status-i2")).toHaveTextContent("conflict-or-corrupt"));
+    expect(screen.getByTestId("item-status-i1")).toHaveTextContent("unstarted");
+    expect(screen.getByTestId("work-progress")).toHaveTextContent("未解決 1");
+    await userEvent.click(screen.getByText("broken.png"));
+    expect(await screen.findByTestId("operation-error")).toHaveTextContent("請先備份並修復");
   });
 
   it("loads additional dataset pages and reports loaded versus total items", async () => {
@@ -646,6 +785,70 @@ describe("App", () => {
     await waitFor(() =>
       expect(client.sessionsDeletePrompt).toHaveBeenCalledWith("s1", 1, "p-1"),
     );
+  });
+
+  it.each(["selection", "tool", "session", "valid"])(
+    "handles a pending prompt move after %s",
+    async (change) => {
+      class TestImage extends EventTarget { naturalWidth = 100; naturalHeight = 100; complete = true; src = ""; }
+      vi.stubGlobal("Image", TestImage);
+      const state = snap({
+        assets: { source_image: "source", thumbnail: null, mask: null },
+        controls: { refine: true, delete_prompt: true },
+        prompt_points: [
+          { point_id: "p-1", x: 10, y: 10, label: 1 },
+          { point_id: "p-2", x: 70, y: 70, label: 0 },
+        ],
+      });
+      const client = host(state);
+      client.sessionsUpdatePrompt = vi.fn(async () => state);
+      useViewStore.setState({ snapshot: state, selectedPromptId: null, tool: "point", engine: "ready", uiError: null, items: [], currentItemId: null, outputGrantId: null, outputDisplayName: null });
+      render(<App host={client} />);
+      const canvas = screen.getByTestId("annotation-canvas");
+      await waitFor(() => expect(canvas).toHaveAttribute("data-image-width", "100"));
+      act(() => useViewStore.getState().setViewport({ zoom: 1, panX: 0, panY: 0, dpr: 1 }));
+      vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({ left: 0, top: 0, width: 100, height: 100, right: 100, bottom: 100, x: 0, y: 0, toJSON: () => ({}) });
+      await userEvent.click(screen.getByTestId("prompt-chip-0"));
+      await userEvent.click(screen.getByTestId("move-prompt"));
+      if (change === "selection") {
+        await userEvent.click(screen.getByTestId("prompt-chip-1"));
+      } else if (change === "tool") {
+        await userEvent.click(screen.getByTestId("tool-point"));
+        await userEvent.click(screen.getByTestId("prompt-chip-0"));
+      } else if (change === "session") {
+        await act(async () => useViewStore.setState({ snapshot: { ...state, protocol_session_id: "s2" }, selectedPromptId: "p-1" }));
+      }
+      const event = new MouseEvent("pointerdown", { bubbles: true, clientX: 40, clientY: 50, button: 0 });
+      Object.defineProperty(event, "pointerId", { value: 7 });
+      await act(async () => fireEvent(canvas, event));
+      if (change === "valid") {
+        await waitFor(() => expect(client.sessionsUpdatePrompt).toHaveBeenCalledWith("s1", 1, "p-1", 40, 50));
+      } else {
+        expect(client.sessionsUpdatePrompt).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it.each(["success", "failure"])("relabels a prompt with stable identity and preserves state on %s", async (outcome) => {
+    const state = snap({ controls: { refine: true }, prompt_points: [{ point_id: "p-1", x: 10, y: 11, label: 0 }] });
+    const client = host(state);
+    client.sessionsUpdatePrompt = vi.fn(async () => {
+      if (outcome === "failure") throw new Error("replay failed");
+      return { ...state, revision: 2, prompt_points: [{ point_id: "p-1", x: 10, y: 11, label: 1 as const }] };
+    });
+    useViewStore.setState({ snapshot: state, selectedPromptId: null, tool: "point", engine: "ready", uiError: null, items: [], currentItemId: null, outputGrantId: null, outputDisplayName: null });
+    render(<App host={client} />);
+    await userEvent.click(screen.getByTestId("prompt-chip-0"));
+    await userEvent.click(screen.getByTestId("relabel-prompt-foreground"));
+    await waitFor(() => expect(client.sessionsUpdatePrompt).toHaveBeenCalledWith("s1", 1, "p-1", undefined, undefined, 1));
+    if (outcome === "success") {
+      await waitFor(() => expect(useViewStore.getState().snapshot?.revision).toBe(2));
+      expect(useViewStore.getState().snapshot?.prompt_points?.[0].label).toBe(1);
+    } else {
+      expect(await screen.findByTestId("operation-error")).toHaveTextContent("replay failed");
+      expect(useViewStore.getState().snapshot).toEqual(state);
+    }
+    expect(useViewStore.getState().selectedPromptId).toBe("p-1");
   });
 
   it("wires frozen-region controls to the host", async () => {

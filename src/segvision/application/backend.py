@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 from typing import Any
@@ -88,10 +89,38 @@ def _verify_mobile_sam_package_source(
         raise ModelArtifactError("official mobile_sam package is unavailable") from exc
     direct_url_text = package.read_text("direct_url.json")
     if direct_url_text:
-        direct_url = json.loads(direct_url_text).get("url")
-        if not isinstance(direct_url, str) or source_revision not in direct_url:
-            raise ModelArtifactError("installed mobile_sam source revision mismatch")
-        return
+        official = "https://github.com/ChaoningZhang/MobileSAM"
+        try:
+            direct = json.loads(direct_url_text)
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise ModelArtifactError("installed mobile_sam source provenance is invalid") from exc
+        if (not isinstance(direct, dict) or source_repository != official
+                or not re.fullmatch(r"[0-9a-f]{40}", source_revision)
+                or direct.get("subdirectory") not in (None, "")
+                or sum(key in direct for key in ("vcs_info", "archive_info", "dir_info")) != 1):
+            raise ModelArtifactError("installed mobile_sam source provenance is invalid")
+        url = direct.get("url")
+        vcs = direct.get("vcs_info")
+        if (url in (official, official + ".git") and isinstance(vcs, dict)
+                and vcs.get("vcs") == "git" and vcs.get("commit_id") == source_revision):
+            return
+        archive_urls = {
+            f"{official}/archive/{source_revision}.zip",
+            f"{official}/archive/{source_revision}.tar.gz",
+            f"https://codeload.github.com/ChaoningZhang/MobileSAM/zip/{source_revision}",
+            f"https://codeload.github.com/ChaoningZhang/MobileSAM/tar.gz/{source_revision}",
+        }
+        archive = direct.get("archive_info")
+        if isinstance(url, str) and url in archive_urls and isinstance(archive, dict) and isinstance(source_archive_sha256, str):
+            hashes = archive.get("hashes")
+            digest = hashes.get("sha256") if isinstance(hashes, dict) else None
+            legacy_hash = archive.get("hash")
+            if digest is None and isinstance(legacy_hash, str) and legacy_hash.startswith("sha256="):
+                digest = legacy_hash.removeprefix("sha256=")
+            if (re.fullmatch(r"[0-9a-fA-F]{64}", source_archive_sha256)
+                    and isinstance(digest, str) and digest.lower() == source_archive_sha256.lower()):
+                return
+        raise ModelArtifactError("installed mobile_sam source revision mismatch")
 
     provenance_value = os.environ.get("SEGVISION_MOBILESAM_PACKAGE_PROVENANCE")
     lock_value = os.environ.get("SEGVISION_MOBILESAM_LOCK")
