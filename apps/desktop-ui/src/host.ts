@@ -632,6 +632,29 @@ export function createNativeAppHost(secret: string): HostClient {
   return createCimShellHost(window.location.origin, secret);
 }
 
+export async function bootstrapNativeAppHost(): Promise<HostClient | undefined> {
+  try {
+    const response = await fetch("/api/segvision/bootstrap", {
+      method: "POST",
+      mode: "same-origin",
+      credentials: "same-origin",
+      cache: "no-store",
+      redirect: "error",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) return undefined;
+    const bootstrap = (await response.json()) as { secret?: unknown } | null;
+    if (typeof bootstrap?.secret === "string" && bootstrap.secret.trim()) {
+      return createNativeAppHost(bootstrap.secret);
+    }
+  } catch {
+    // Let App show its existing connection error without exposing launch configuration.
+  }
+  return undefined;
+}
+
 export function resolveHost(): HostClient {
   const w = window as unknown as {
     __SEGVISION_E2E_HOST__?: HostClient;

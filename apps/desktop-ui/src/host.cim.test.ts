@@ -1,11 +1,58 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  bootstrapNativeAppHost,
   createE2EHost,
   createNativeAppHost,
   createTauriHost,
   encodeHostPathHeader,
   pickDirectoryViaCimShell,
 } from "./host";
+
+describe("installed NativeApp bootstrap", () => {
+  it("gets the launch secret from the same-origin App proxy and keeps it out of URLs", async () => {
+    const launchSecret = "installed-launch-secret";
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ secret: launchSecret })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ready: true })));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const client = await bootstrapNativeAppHost();
+      expect(client).toBeDefined();
+      await expect(client?.engineHealth()).resolves.toMatchObject({ ready: true });
+      expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/segvision/bootstrap", {
+        method: "POST",
+        mode: "same-origin",
+        credentials: "same-origin",
+        cache: "no-store",
+        redirect: "error",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+        signal: expect.any(AbortSignal),
+      });
+      expect(fetchMock).toHaveBeenNthCalledWith(2, `${window.location.origin}/v1/health`, {
+        headers: expect.objectContaining({ "X-SegVision-Launch-Secret": launchSecret }),
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([
+    [403, JSON.stringify({ secret: "denied-secret" })],
+    [200, "not JSON"],
+    [200, JSON.stringify({ secret: 123 })],
+    [200, JSON.stringify({ secret: " " })],
+  ])("leaves the host unavailable for an invalid bootstrap response (%i, %s)", async (status, body) => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(new Response(body, { status }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      await expect(bootstrapNativeAppHost()).resolves.toBeUndefined();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
 
 describe("CIM folder picker", () => {
   it("uses the dialog plugin when custom choose_file is blocked", async () => {
