@@ -394,6 +394,68 @@ paths:
                 $ref: "#/components/schemas/Snapshot"
         default:
           $ref: "#/components/responses/Error"
+  /v1/sessions/{session_id}/extend-edit-bottom:
+    post:
+      operationId: sessions.extend_edit_bottom
+      tags: [control]
+      description: Grow the manual work crop downward without changing the SAM prompt box or running inference.
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/MutationEnvelope"
+                - type: object
+                  required: [bottom_y_exclusive]
+                  properties:
+                    bottom_y_exclusive:
+                      type: integer
+                      minimum: 1
+                      description: Requested full-image bottom boundary, clamped at image height.
+      responses:
+        "200":
+          description: Snapshot with carried-forward manual mask
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Snapshot"
+        default:
+          $ref: "#/components/responses/Error"
+  /v1/sessions/{session_id}/extend-edit-edge:
+    post:
+      operationId: sessions.extend_edit_edge
+      tags: [control]
+      description: Move one edge of the manual work crop outward while retaining the selected mask in full-image coordinates. The SAM prompt and model state are not recomputed.
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/MutationEnvelope"
+                - type: object
+                  required: [edge, coordinate]
+                  properties:
+                    edge:
+                      type: string
+                      enum: [left, top, right, bottom]
+                    coordinate:
+                      type: integer
+                      description: Full-image boundary clamped within the source image. Left and top are inclusive, right and bottom exclusive. The boundary must move outward.
+      responses:
+        "200":
+          description: Snapshot with carried-forward manual mask
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Snapshot"
+        default:
+          $ref: "#/components/responses/Error"
   /v1/sessions/{session_id}/acknowledge-warning:
     post:
       operationId: sessions.acknowledge_warning
@@ -992,6 +1054,12 @@ components:
             mask: { type: ["string", "null"] }
             locked_foreground: { type: ["string", "null"] }
             locked_background: { type: ["string", "null"] }
+            disagreement_mask:
+              type: ["string", "null"]
+              description: Crop-resolution mask token for the union minus intersection of visible candidates. Null for an empty layer.
+            crop_edge_risk_mask:
+              type: ["string", "null"]
+              description: Crop-resolution mask token for candidate foreground on the one-pixel work-crop boundary. Null for an empty layer.
         first_roi_locked_at: { type: ["number", "null"] }
         timing_measurement_status: { enum: ["comparable", "not_comparable_clock_discontinuity", null] }
         annotation_elapsed_seconds: { type: ["number", "null"], minimum: 0 }

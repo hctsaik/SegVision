@@ -4,6 +4,10 @@ Default desktop shell: React + Vite UI, Tauri 2 host, Python sidecar.
 
 PySide6 remains available as `segvision-pyside6` / `segvision pyside6`.
 
+NativeApp uses the same React workspace through the managed `segvision-main` entry.
+See the [NativeApp GUI comparison](../docs/nativeapp-gui-alignment.md) for the
+tools and workflow available through each entry.
+
 The development Native App requests the official CPU MobileSAM backend. It validates
 `models/local-evaluation.json`, the referenced local-evaluation authorization and
 provenance records, and the checkpoint SHA-256 before deserialization. This local

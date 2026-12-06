@@ -518,6 +518,35 @@ describe("App", () => {
     expect(screen.getByTestId("tool-point-remove")).toHaveAttribute("aria-pressed", "true");
   });
 
+  it("offers expansion on the canvas only after a search box exists", async () => {
+    const opened = snap({
+      workflow_state: "IMAGE_OPEN",
+      candidates: [],
+      selected_candidate_id: null,
+      controls: { roi: true },
+    });
+    const locked = snap({ revision: 2, user_roi_full: [10, 10, 30, 30], controls: { roi: true } });
+    const client = host(locked);
+    useViewStore.setState({ snapshot: opened, inspectorCollapsed: true });
+    render(<App host={client} />);
+    await waitFor(() => expect(useViewStore.getState().engine).toBe("ready"));
+    const canvas = screen.getByTestId("annotation-canvas");
+    const expand = screen.getByTestId("expand-roi");
+    expect(expand).toBeDisabled();
+    expect(screen.getByTestId("inspector-expand-roi")).toBeDisabled();
+    fireEvent.keyDown(canvas, { key: "x" });
+    expect(client.sessionsExpandRoi).not.toHaveBeenCalled();
+
+    act(() => useViewStore.getState().applySnapshot(locked));
+    await userEvent.click(expand);
+    await waitFor(() => expect(client.sessionsExpandRoi).toHaveBeenCalledWith("s1", 2));
+    fireEvent.keyDown(canvas, { key: "x" });
+    await waitFor(() => expect(client.sessionsExpandRoi).toHaveBeenCalledTimes(2));
+    await userEvent.click(screen.getByTestId("toggle-inspector"));
+    await userEvent.click(screen.getByTestId("inspector-expand-roi"));
+    await waitFor(() => expect(client.sessionsExpandRoi).toHaveBeenCalledTimes(3));
+  });
+
   it("exposes the SAM two-point box and separate edit-area tool before local editing", async () => {
     const state = snap({
       workflow_state: "IMAGE_OPEN",
@@ -928,6 +957,62 @@ describe("App", () => {
     expect(list).not.toHaveTextContent("foreground touches");
   });
 
+  it("requires separate warning confirmation for the selected mask and current revision", async () => {
+    const warning = { code: "TOUCHES_WORK_CROP_EDGE", message: "crop edge" };
+    const base = snap();
+    const initial = snap({
+      ...base,
+      warnings: [warning],
+      candidates: [{ ...base.candidates[0], warnings: [warning] }],
+      controls: { accept: true, needs_review: true },
+    });
+    const client = host(initial);
+    useViewStore.setState({
+      snapshot: initial, outputGrantId: "out", inspectorCollapsed: true, uiError: null,
+    });
+    render(<App host={client} />);
+    const checkbox = screen.getByRole("checkbox", { name: "已檢查邊緣" });
+    expect(checkbox).toHaveAccessibleDescription(/藍線.*檢查.*漏切/);
+    const save = screen.getByTestId("save-bar-accept");
+    expect(save).toBeDisabled();
+    expect(screen.getByTestId("save-and-next")).toBeDisabled();
+    expect(screen.getByTestId("save-bar-review")).toBeEnabled();
+    fireEvent.keyDown(screen.getByTestId("annotation-canvas"), { key: " " });
+    expect(screen.getByTestId("operation-error")).toHaveTextContent("請檢查目前的遮罩");
+    expect(client.sessionsAccept).not.toHaveBeenCalled();
+    expect(client.pickerOpenFolder).not.toHaveBeenCalled();
+
+    await userEvent.click(checkbox);
+    expect(save).toBeEnabled();
+    act(() => useViewStore.getState().applySnapshot({ ...initial, revision: 2 }));
+    expect(checkbox).not.toBeChecked();
+    expect(save).toBeDisabled();
+    await userEvent.click(checkbox);
+    await userEvent.click(save);
+    await waitFor(() =>
+      expect(client.sessionsAccept).toHaveBeenCalledWith("s1", 2, [warning.code], "out", false),
+    );
+  });
+
+  it("does not require edge confirmation when only an unselected candidate touches the edge", async () => {
+    const warning = { code: "TOUCHES_WORK_CROP_EDGE", message: "crop edge" };
+    const candidate = snap().candidates[0];
+    const snapshot = snap({
+      warnings: [warning],
+      candidates: [
+        { ...candidate, warnings: [] },
+        { ...candidate, candidate_id: "c2", warnings: [warning] },
+      ],
+      controls: { accept: true },
+    });
+    const client = host(snapshot);
+    useViewStore.setState({ snapshot, outputGrantId: "out" });
+    render(<App host={client} />);
+    expect(screen.queryByTestId("confirm-mask-warnings")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByTestId("save-bar-accept"));
+    await waitFor(() => expect(client.sessionsAccept).toHaveBeenCalledWith("s1", 1, [], "out", false));
+  });
+
   it("switches candidates and can clear the authoritative selection", async () => {
     const secondCandidate = {
       candidate_id: "c2",
@@ -1030,9 +1115,10 @@ describe("App", () => {
     client.sessionsAccept = vi.fn(async () => snap({ workflow_state: "ACCEPTED" }));
     render(<App host={client} />);
 
-    expect(screen.getByTestId("accept")).toBeEnabled();
-    expect(screen.getByTestId("save-bar")).toHaveTextContent(/先選資料夾/);
-    await userEvent.click(screen.getByTestId("accept"));
+    const save = screen.getByTestId("save-bar-accept");
+    expect(save).toBeEnabled();
+    expect(save).toHaveAccessibleName("選擇資料夾並儲存");
+    await userEvent.click(save);
 
     await waitFor(() => expect(client.pickerOpenFolder).toHaveBeenCalledWith("output"));
     await waitFor(() =>

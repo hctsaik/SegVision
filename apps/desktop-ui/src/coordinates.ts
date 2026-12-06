@@ -1,4 +1,16 @@
 export type Rect = [number, number, number, number];
+export const EDIT_CROP_EDGES = ["left", "top", "right", "bottom"] as const;
+export type EditCropEdge = (typeof EDIT_CROP_EDGES)[number];
+
+export function editCropStrip(crop: Rect, edge: EditCropEdge, coordinate: number): Rect {
+  const [left, top, right, bottom] = crop;
+  switch (edge) {
+    case "left": return [coordinate, top, left, bottom];
+    case "top": return [left, coordinate, right, top];
+    case "right": return [right, top, coordinate, bottom];
+    case "bottom": return [left, bottom, right, coordinate];
+  }
+}
 
 export interface Viewport {
   zoom: number;

@@ -1,7 +1,13 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { App } from "./App";
-import { createCimShellHost, createE2EHost, createNativeAppHost } from "./host";
+import {
+  bootstrapNativeAppHost,
+  createCimShellHost,
+  createE2EHost,
+  createNativeAppHost,
+  type HostClient,
+} from "./host";
 import { useViewStore } from "./store";
 import "./styles.css";
 
@@ -50,8 +56,24 @@ if (import.meta.env.DEV && params.get("e2e") === "1") {
   hostWindow.__SEGVISION_CIM_HOST__ = createCimShellHost(sidecar, params.get("secret") || "");
 }
 
-ReactDOM.createRoot(document.getElementById("root")!).render(
-  <React.StrictMode>
-    <App />
-  </React.StrictMode>,
-);
+function render(host?: HostClient) {
+  ReactDOM.createRoot(document.getElementById("root")!).render(
+    <React.StrictMode>
+      <App host={host} />
+    </React.StrictMode>,
+  );
+}
+
+// The installed Runtime can inject its folder bridge without the adapter's
+// config. Use the same managed client after obtaining config from localhost.
+if (
+  !hostWindow.__SEGVISION_CIM_HOST__ &&
+  hostWindow.NATIVEAPP_LOCAL_API === "" &&
+  typeof hostWindow.cimHost?.chooseFile === "function" &&
+  window.location.protocol === "http:" &&
+  window.location.hostname === "127.0.0.1"
+) {
+  void bootstrapNativeAppHost().then(render);
+} else {
+  render();
+}

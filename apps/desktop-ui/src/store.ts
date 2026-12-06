@@ -21,6 +21,7 @@ export type Tool =
   | "brush"
   | "erase"
   | "lock-region"
+  | "extend-edit-edge"
   | "pan";
 /** Stable fallback category used when a dataset has no manifest class_id. */
 export const DEFAULT_CLASS_ID = "Defect";

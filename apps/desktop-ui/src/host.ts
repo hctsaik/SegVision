@@ -1,4 +1,5 @@
 import { PROTOCOL_VERSION } from "./protocol";
+import type { EditCropEdge } from "./coordinates";
 
 export type Snapshot = {
   protocol_session_id: string;
@@ -27,6 +28,7 @@ export type Snapshot = {
     capabilities: { can_refine: boolean; can_local_edit: boolean; can_commit: boolean };
     mask_token: string;
     prompt_points?: Array<{ point_id?: string; x: number; y: number; label: 0 | 1 }>;
+    warnings?: Snapshot["warnings"];
   }>;
   warnings: Array<{ code: string; message: string }>;
   acknowledged_warnings?: string[];
@@ -37,6 +39,8 @@ export type Snapshot = {
     mask: string | null;
     locked_foreground?: string | null;
     locked_background?: string | null;
+    disagreement_mask?: string | null;
+    crop_edge_risk_mask?: string | null;
   };
   first_roi_locked_at?: number | null;
   timing_measurement_status?: "comparable" | "not_comparable_clock_discontinuity" | null;
@@ -160,6 +164,8 @@ export type HostClient = {
   updatesVerify?(packagePath: string): Promise<Record<string, unknown>>;
   sessionsManualEmpty(sessionId: string, base: number, roi?: number[] | null): Promise<Snapshot>;
   sessionsExpandRoi(sessionId: string, base: number): Promise<Snapshot>;
+  sessionsExtendEditBottom?(sessionId: string, base: number, bottom: number): Promise<Snapshot>;
+  sessionsExtendEditEdge?(sessionId: string, base: number, edge: EditCropEdge, coordinate: number): Promise<Snapshot>;
   sessionsAccept(
     sessionId: string,
     base: number,
@@ -386,6 +392,10 @@ function createHttpHost(baseUrl: string, secret: string, folders: HttpFolderAcce
       }),
     sessionsExpandRoi: (sessionId, base) =>
       post(`/v1/sessions/${sessionId}/expand-roi`, { base_revision: base }),
+    sessionsExtendEditBottom: (sessionId, base, bottom) =>
+      post(`/v1/sessions/${sessionId}/extend-edit-bottom`, { base_revision: base, bottom_y_exclusive: bottom }),
+    sessionsExtendEditEdge: (sessionId, base, edge, coordinate) =>
+      post(`/v1/sessions/${sessionId}/extend-edit-edge`, { base_revision: base, edge, coordinate }),
     sessionsAccept: (sessionId, base, acks, outputGrantId, fitPrototype = false) =>
       post(`/v1/sessions/${sessionId}/accept`, {
         base_revision: base,
@@ -519,6 +529,10 @@ export function createTauriHost(): HostClient {
       }),
     sessionsExpandRoi: (sessionId, base) =>
       tauriInvoke("sessions_expand_roi", { session_id: sessionId, base_revision: base }),
+    sessionsExtendEditBottom: (sessionId, base, bottom) =>
+      tauriInvoke("sessions_extend_edit_bottom", { session_id: sessionId, base_revision: base, bottom_y_exclusive: bottom }),
+    sessionsExtendEditEdge: (sessionId, base, edge, coordinate) =>
+      tauriInvoke("sessions_extend_edit_edge", { session_id: sessionId, base_revision: base, edge, coordinate }),
     sessionsAccept: (sessionId, base, acks, outputGrantId, fitPrototype = false) =>
       tauriInvoke("sessions_accept", {
         session_id: sessionId,
@@ -639,6 +653,8 @@ export function createCimShellHost(baseUrl: string, secret: string): HostClient 
     draftsDiscard: (datasetId, itemId, draftId) => live().draftsDiscard!(datasetId, itemId, draftId),
     sessionsManualEmpty: (sessionId, base, roi) => live().sessionsManualEmpty(sessionId, base, roi),
     sessionsExpandRoi: (sessionId, base) => live().sessionsExpandRoi(sessionId, base),
+    sessionsExtendEditBottom: (sessionId, base, bottom) => live().sessionsExtendEditBottom!(sessionId, base, bottom),
+    sessionsExtendEditEdge: (sessionId, base, edge, coordinate) => live().sessionsExtendEditEdge!(sessionId, base, edge, coordinate),
     sessionsAccept: (sessionId, base, acks, outputGrantId, fitPrototype) =>
       live().sessionsAccept(sessionId, base, acks, outputGrantId, fitPrototype),
     sessionsNeedsReview: (sessionId, base, reason, outputGrantId) =>
@@ -667,6 +683,30 @@ export function createNativeAppHost(secret: string): HostClient {
       return { grant_id: result.grant_id, display_name: result.display_name || "已選取的資料夾" };
     },
   });
+}
+
+/** Installed NativeApp can serve the build without the adapter's injected config. */
+export async function bootstrapNativeAppHost(): Promise<HostClient | undefined> {
+  try {
+    const response = await fetch("/api/segvision/bootstrap", {
+      method: "POST",
+      mode: "same-origin",
+      credentials: "same-origin",
+      cache: "no-store",
+      redirect: "error",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) return undefined;
+    const config = (await response.json()) as { secret?: unknown } | null;
+    if (typeof config?.secret === "string" && config.secret.trim()) {
+      return createNativeAppHost(config.secret);
+    }
+  } catch {
+    // App displays its regular connection error if the local host is unreachable.
+  }
+  return undefined;
 }
 
 export function resolveHost(): HostClient {

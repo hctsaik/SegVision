@@ -20,6 +20,8 @@ pub const OPERATIONS: &[&str] = &[
     "sessions.update_prompt",
     "sessions.begin_manual_empty",
     "sessions.expand_roi",
+    "sessions.extend_edit_bottom",
+    "sessions.extend_edit_edge",
     "sessions.acknowledge_warning",
     "sessions.accept",
     "sessions.needs_review",

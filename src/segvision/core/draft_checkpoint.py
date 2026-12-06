@@ -23,7 +23,7 @@ import numpy as np
 from segvision.core.api import AnnotationSession, SegVisionEngine, _mask_fingerprint
 from segvision.application.config import HISTORY_MAX_DEPTH
 from segvision.core.errors import PersistenceError
-from segvision.core.geometry import reconstruct_full_mask
+from segvision.core.geometry import extract_crop, reconstruct_full_mask, restore_work_crop
 from segvision.core.recipe import CVRecipe
 from segvision.core.types import (
     Candidate, CandidateSource, FrozenRegion, GeneratorKind, ModelIdentity,
@@ -214,10 +214,13 @@ def restore_checkpoint(engine: SegVisionEngine, image: np.ndarray, image_id: str
     try:
         recipe = CVRecipe(**recipe_data)
         core = engine.start(image, image_id, class_id, basic(raw["roi"]), recipe)
+        # Model handles always refer to the ordinary padded SAM crop. The
+        # active manual crop may grow outwards while retaining that handle for Undo.
+        model_context = core.context
+        full_shape = (core.image_height, core.image_width)
+        core.context = restore_work_crop(full_shape, basic(raw["roi"]), basic(raw["crop"]))
     except Exception as exc:
         raise PersistenceError("draft geometry or recipe is invalid") from exc
-    if list(core.context.crop_rect_full) != basic(raw["crop"]):
-        raise PersistenceError("draft crop geometry changed")
     cache: dict[tuple[int, str], EncodedState] = {}
     max_array_elements = max(core.image_height * core.image_width, 256 * 256)
     def unpack(value: Any) -> Any:
@@ -230,11 +233,14 @@ def restore_checkpoint(engine: SegVisionEngine, image: np.ndarray, image_id: str
             return cls(value["value"])
         if kind == "encoded":
             rev, fingerprint = value.get("revision"), value.get("crop_fingerprint")
-            if type(rev) is not int or rev < 1 or fingerprint != _mask_fingerprint(core.crop):
+            if type(rev) is not int or rev < 1 or not isinstance(fingerprint, str):
                 raise PersistenceError("draft encoded crop identity mismatch")
             key = (rev, fingerprint)
             if key not in cache:
-                cache[key] = engine.backend.encode(core.crop, session_id=core.session_id, revision=rev, crop_fingerprint=fingerprint)
+                crop = extract_crop(image, model_context)
+                if fingerprint != _mask_fingerprint(crop):
+                    raise PersistenceError("draft encoded crop identity mismatch")
+                cache[key] = engine.backend.encode(crop, session_id=core.session_id, revision=rev, crop_fingerprint=fingerprint)
             return cache[key]
         if kind == "array":
             try:
@@ -301,10 +307,19 @@ def restore_checkpoint(engine: SegVisionEngine, image: np.ndarray, image_id: str
         if not isinstance(current, dict) or not isinstance(current.get("candidates"), dict) or (current.get("current_id") is not None and current["current_id"] not in current["candidates"]):
             raise PersistenceError("draft selection is invalid")
         checkpoint_keys = set(core._capture_checkpoint())
-        full_shape = (core.image_height, core.image_width)
         for checkpoint in [current, *state["undo"], *state["redo"]]:
-            if not isinstance(checkpoint, dict) or set(checkpoint) != checkpoint_keys or not isinstance(checkpoint.get("candidates"), dict):
+            if not isinstance(checkpoint, dict) or set(checkpoint) not in (checkpoint_keys, checkpoint_keys - {"geometry"}) or not isinstance(checkpoint.get("candidates"), dict):
                 raise PersistenceError("draft history checkpoint is invalid")
+            # Older drafts did not store per-checkpoint geometry. They can
+            # only contain snapshots of the same ordinary crop.
+            if "geometry" not in checkpoint:
+                if core.context != model_context:
+                    raise PersistenceError("draft history lacks its extended geometry")
+                checkpoint["geometry"] = (core.context.user_roi_full, core.context.crop_rect_full)
+            roi, crop = checkpoint["geometry"]
+            context = restore_work_crop(full_shape, roi, crop)
+            if context.user_roi_full != model_context.user_roi_full or (checkpoint is current and context != core.context):
+                raise PersistenceError("draft checkpoint geometry does not match its search box")
             if type(checkpoint["revision"]) is not int or checkpoint["revision"] < 1 or type(checkpoint["manual_mode"]) is not bool or type(checkpoint["pass_index"]) is not int or checkpoint["pass_index"] < 1:
                 raise PersistenceError("draft checkpoint revision or mode is invalid")
             if checkpoint["current_id"] is not None and checkpoint["current_id"] not in checkpoint["candidates"]:
@@ -318,7 +333,7 @@ def restore_checkpoint(engine: SegVisionEngine, image: np.ndarray, image_id: str
                 raise PersistenceError("draft refinable candidates have no encoded state")
             for name in ("working_mask", "model_mask"):
                 mask = checkpoint[name]
-                if mask is not None and (not isinstance(mask, np.ndarray) or mask.dtype != np.bool_ or mask.shape != core.context.shape):
+                if mask is not None and (not isinstance(mask, np.ndarray) or mask.dtype != np.bool_ or mask.shape != context.shape):
                     raise PersistenceError("draft checkpoint crop mask is invalid")
             regions, region_masks = checkpoint["frozen_regions"], checkpoint["frozen_region_full_masks"]
             if not isinstance(regions, dict) or not isinstance(region_masks, dict) or set(regions) != set(region_masks):
@@ -332,7 +347,7 @@ def restore_checkpoint(engine: SegVisionEngine, image: np.ndarray, image_id: str
             if np.logical_and(lock_values[0], lock_values[1]).any() or not np.array_equal(lock_values[1], checkpoint["locked_foreground"]) or not np.array_equal(lock_values[0], checkpoint["locked_background"]):
                 raise PersistenceError("draft locked-region state is inconsistent")
             for key, candidate in checkpoint["candidates"].items():
-                if not isinstance(candidate, Candidate) or candidate.candidate_id != key or key not in state["history"] or candidate.revision != checkpoint["revision"] or candidate.mask.shape != core.context.shape:
+                if not isinstance(candidate, Candidate) or candidate.candidate_id != key or key not in state["history"] or candidate.revision != checkpoint["revision"] or candidate.mask.shape != context.shape or (candidate.can_refine and context != model_context):
                     raise PersistenceError("draft checkpoint candidate identity is invalid")
                 historical = state["history"][key]
                 if candidate.to_dict() != historical.to_dict() or not np.array_equal(candidate.mask, historical.mask) or _pack(candidate._mask_state, core.session_id, [0, max_array_elements]) != _pack(historical._mask_state, core.session_id, [0, max_array_elements]):

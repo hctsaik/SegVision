@@ -289,6 +289,263 @@ def test_open_list_and_binary_assets(client: TestClient, dataset: Path):
     assert set(np.unique(pixels).tolist()) <= {0, 255}
 
 
+def test_snapshot_publishes_work_crop_uncertainty_and_restores_layers_on_undo(
+    client: TestClient, dataset: Path,
+):
+    dataset_id = _open(client, dataset)["dataset_id"]
+    item_id = client.get(f"/v1/datasets/{dataset_id}/items", headers=HEADERS).json()["items"][0]["item_id"]
+    created = client.post(
+        "/v1/sessions", headers=HEADERS,
+        json={
+            "protocol_version": "1.1", "request_id": _rid(), "base_revision": 0,
+            "dataset_id": dataset_id, "item_id": item_id,
+        },
+    )
+    assert created.status_code == 200, created.text
+    initial = created.json()
+    assert initial["assets"]["disagreement_mask"] is None
+    assert initial["assets"]["crop_edge_risk_mask"] is None
+    session_id = initial["protocol_session_id"]
+
+    def mutate(route: str, revision: int, **params):
+        response = client.post(
+            f"/v1/sessions/{session_id}/{route}", headers=HEADERS,
+            json={
+                "protocol_version": "1.1", "request_id": _rid(),
+                "base_revision": revision, **params,
+            },
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def pixels(token: str) -> np.ndarray:
+        response = client.get(f"/v1/assets/{token}", headers=HEADERS)
+        assert response.status_code == 200, response.text
+        assert response.headers["content-type"] == "image/png"
+        return np.asarray(Image.open(io.BytesIO(response.content)))
+
+    proposed = mutate("lock-roi", 0, class_id="part", roi_xyxy=[10, 8, 38, 36])
+    assert proposed["crop_rect_full"] == [7, 5, 41, 39]
+    assert len(proposed["candidates"]) == 3
+    revision = proposed["revision"]
+    widest = pixels(proposed["assets"]["mask"])
+    assert widest[3, 3] == 255  # The user ROI starts at (3, 3) within the padded crop.
+    assert proposed["assets"]["crop_edge_risk_mask"] is None
+    assert "TOUCHES_WORK_CROP_EDGE" not in {w["code"] for w in proposed["warnings"]}
+    disagreement = np.zeros((34, 34), dtype=np.uint8)
+    disagreement[2:-2, 2:-2] = 255
+    disagreement[4:-4, 4:-4] = 0
+    np.testing.assert_array_equal(pixels(proposed["assets"]["disagreement_mask"]), disagreement)
+
+    edited = mutate("edits", revision, operation="brush", points=[[0, 11]], radius=0)
+    assert len(edited["candidates"]) == 1
+    assert edited["assets"]["disagreement_mask"] is None
+    assert "TOUCHES_WORK_CROP_EDGE" in {w["code"] for w in edited["warnings"]}
+    crop_edge = np.zeros_like(disagreement)
+    crop_edge[11, 0] = 255
+    np.testing.assert_array_equal(pixels(edited["assets"]["crop_edge_risk_mask"]), crop_edge)
+
+    restored = mutate("undo", revision)
+    assert restored["assets"]["crop_edge_risk_mask"] is None
+    np.testing.assert_array_equal(pixels(restored["assets"]["disagreement_mask"]), disagreement)
+    redone = mutate("redo", revision)
+    assert redone["assets"]["disagreement_mask"] is None
+    np.testing.assert_array_equal(pixels(redone["assets"]["crop_edge_risk_mask"]), crop_edge)
+
+    expanded = mutate("expand-roi", revision)
+    assert expanded["revision"] == revision + 1
+    assert expanded["assets"]["crop_edge_risk_mask"] is None
+    x0, y0, x1, y1 = expanded["crop_rect_full"]
+    assert pixels(expanded["assets"]["disagreement_mask"]).shape == (y1 - y0, x1 - x0)
+
+
+def test_extend_edit_bottom_persists_geometry_and_undo_without_inference(client: TestClient, dataset: Path):
+    def open_image():
+        dataset_id = _open(client, dataset)["dataset_id"]
+        item_id = client.get(f"/v1/datasets/{dataset_id}/items", headers=HEADERS).json()["items"][0]["item_id"]
+        response = client.post("/v1/sessions", headers=HEADERS, json={
+            "request_id": _rid(), "base_revision": 0, "dataset_id": dataset_id, "item_id": item_id,
+        })
+        assert response.status_code == 200, response.text
+        return dataset_id, item_id, response.json()
+
+    def mutate(route: str, revision: int, **params):
+        response = client.post(f"/v1/sessions/{session_id}/{route}", headers=HEADERS, json={
+            "request_id": _rid(), "base_revision": revision, **params,
+        })
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def mask(snapshot: dict) -> np.ndarray:
+        response = client.get(f"/v1/assets/{snapshot['assets']['mask']}", headers=HEADERS)
+        assert response.status_code == 200, response.text
+        return np.asarray(Image.open(io.BytesIO(response.content)))
+
+    output = dataset / "annotations"
+    output.mkdir()
+    _, _, created = open_image()
+    session_id = created["protocol_session_id"]
+    proposed = mutate("lock-roi", 0, class_id="part", roi_xyxy=[10, 8, 38, 29])
+    prior = mutate("edits", proposed["revision"], operation="brush", points=[[0, 8]], radius=0)
+    old_crop = prior["crop_rect_full"]
+    old_mask = mask(prior)
+    old_revision = prior["revision"]
+    backend = client.app.state.application.backend
+    ledger = list(backend.ledger)
+    assert prior["controls"]["extend_edit_bottom"]
+
+    forged = client.post(f"/v1/sessions/{session_id}/extend-edit-bottom", headers=HEADERS, json={
+        "request_id": _rid(), "base_revision": old_revision, "bottom_y_exclusive": old_crop[3] + 0.5,
+    })
+    assert forged.status_code == 400 and forged.json()["code"] == "validation_failed"
+    extended = mutate("extend-edit-bottom", old_revision, bottom_y_exclusive=old_crop[3] + 4)
+    assert extended["revision"] == old_revision + 1
+    assert extended["crop_rect_full"] == [*old_crop[:3], old_crop[3] + 4]
+    assert extended["user_roi_full"] == prior["user_roi_full"]
+    assert extended["workflow_state"] == "LOCAL_EDITING" and not extended["controls"]["refine"]
+    assert len(extended["candidates"]) == 1
+    assert extended["draft"]["state"] == "saved"
+    expected = np.pad(old_mask, ((0, 4), (0, 0)))
+    np.testing.assert_array_equal(mask(extended), expected)
+    assert backend.ledger == ledger
+
+    # A new service must display the same pixels and restore both historical
+    # crop sizes when Undo/Redo is used after the worker has restarted.
+    client = TestClient(create_app(secret=SECRET, actor="scripted_test"))
+    dataset_id, item_id, reopened = open_image()
+    session_id = reopened["protocol_session_id"]
+    resumed = client.post("/v1/drafts/load", headers=HEADERS, json={
+        "request_id": _rid(), "base_revision": 0, "dataset_id": dataset_id,
+        "item_id": item_id, "session_id": session_id,
+    })
+    assert resumed.status_code == 200, resumed.text
+    np.testing.assert_array_equal(mask(resumed.json()["snapshot"]), expected)
+    backend = client.app.state.application.backend
+    ledger = list(backend.ledger)
+    undone = mutate("undo", extended["revision"])
+    assert undone["crop_rect_full"] == old_crop and undone["revision"] == old_revision
+    np.testing.assert_array_equal(mask(undone), old_mask)
+    redone = mutate("redo", old_revision)
+    assert redone["crop_rect_full"] == extended["crop_rect_full"]
+    np.testing.assert_array_equal(mask(redone), expected)
+    brushed = mutate("edits", redone["revision"], operation="brush", points=[[6, old_mask.shape[0]]], radius=0)
+    expected[old_mask.shape[0], 6] = 255
+    np.testing.assert_array_equal(mask(brushed), expected)
+    assert backend.ledger == ledger
+
+    result = mutate("accept", brushed["revision"], output_root=str(output),
+                    acknowledge_warnings=[warning["code"] for warning in brushed["warnings"]])
+    assert result["workflow_state"] == "ACCEPTED"
+    saved = json.loads(next(output.glob("*.json")).read_text())
+    assert any(operation["kind"] == "extend_edit_bottom" for operation in saved["operations"])
+    x0, y0, x1, y1 = brushed["crop_rect_full"]
+    full = np.zeros((40, 50), dtype=np.uint8)
+    full[y0:y1, x0:x1] = expected
+    np.testing.assert_array_equal(np.asarray(Image.open(output / saved["mask"]["filename"])), full)
+
+
+def test_extend_edit_edges_preserves_full_image_pixels_and_restores_history(client: TestClient, dataset: Path):
+    def open_image(transport: TestClient) -> tuple[str, str, str]:
+        dataset_id = _open(transport, dataset)["dataset_id"]
+        item_id = transport.get(f"/v1/datasets/{dataset_id}/items", headers=HEADERS).json()["items"][0]["item_id"]
+        response = transport.post("/v1/sessions", headers=HEADERS, json={
+            "request_id": _rid(), "base_revision": 0, "dataset_id": dataset_id, "item_id": item_id,
+        })
+        assert response.status_code == 200, response.text
+        return dataset_id, item_id, response.json()["protocol_session_id"]
+
+    def mutate(route: str, revision: int, **params) -> dict:
+        response = client.post(f"/v1/sessions/{session_id}/{route}", headers=HEADERS, json={
+            "request_id": _rid(), "base_revision": revision, **params,
+        })
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def pixels(token: str) -> np.ndarray:
+        response = client.get(f"/v1/assets/{token}", headers=HEADERS)
+        assert response.status_code == 200, response.text
+        return np.asarray(Image.open(io.BytesIO(response.content)))
+
+    def full_mask(snapshot: dict) -> np.ndarray:
+        x0, y0, x1, y1 = snapshot["crop_rect_full"]
+        value = np.zeros((40, 50), dtype=np.uint8)
+        value[y0:y1, x0:x1] = pixels(snapshot["assets"]["mask"])
+        return value
+
+    output = dataset / "annotations"
+    output.mkdir()
+    _, _, session_id = open_image(client)
+    roi = [14, 11, 34, 29]
+    proposed = mutate("lock-roi", 0, class_id="part", roi_xyxy=roi)
+    y, x = np.argwhere(full_mask(proposed))[0]
+    original = mutate("regions/lock", proposed["revision"], x=int(x), y=int(y), label=1)
+    assert original["controls"]["extend_edit_edge"]
+    expected = full_mask(original)
+    locked = pixels(original["assets"]["locked_foreground"])
+    backend = client.app.state.application.backend
+    ledger = list(backend.ledger)
+
+    # Neither malformed requests nor an attempted inward crop changes the draft.
+    for params in ({"edge": "diagonal", "coordinate": 2}, {"edge": "left", "coordinate": True},
+                   {"edge": "left", "coordinate": original["crop_rect_full"][0] + 1}):
+        response = client.post(f"/v1/sessions/{session_id}/extend-edit-edge", headers=HEADERS, json={
+            "request_id": _rid(), "base_revision": original["revision"], **params,
+        })
+        assert response.status_code == 400 and response.json()["code"] == "validation_failed"
+
+    # Left and top shift the crop origin, so preserving only undisturbed rows
+    # in the crop buffer would misalign the original pixels in the source image.
+    current = original
+    crops = [original["crop_rect_full"]]
+    for index, edge, coordinate in ((0, "left", -9), (1, "top", -5), (2, "right", 69), (3, "bottom", 48)):
+        new_crop = current["crop_rect_full"].copy()
+        new_crop[index] = (0, 0, 50, 40)[index]
+        current = mutate("extend-edit-edge", current["revision"], edge=edge, coordinate=coordinate)
+        assert current["crop_rect_full"] == new_crop
+        assert current["user_roi_full"] == roi
+        assert current["workflow_state"] == "LOCAL_EDITING" and not current["controls"]["refine"]
+        assert len(current["candidates"]) == 1
+        np.testing.assert_array_equal(full_mask(current), expected)
+        np.testing.assert_array_equal(pixels(current["assets"]["locked_foreground"]), locked)
+        crops.append(new_crop)
+    assert not current["controls"]["extend_edit_edge"] and not current["controls"]["extend_edit_bottom"]
+    assert current["draft"]["state"] == "saved" and backend.ledger == ledger
+
+    # Reloading reconstructs the original model crop and every manual geometry.
+    client = TestClient(create_app(secret=SECRET, actor="scripted_test"))
+    dataset_id, item_id, session_id = open_image(client)
+    resumed = client.post("/v1/drafts/load", headers=HEADERS, json={
+        "request_id": _rid(), "base_revision": 0, "dataset_id": dataset_id,
+        "item_id": item_id, "session_id": session_id,
+    })
+    assert resumed.status_code == 200, resumed.text
+    current = resumed.json()["snapshot"]
+    np.testing.assert_array_equal(full_mask(current), expected)
+    backend = client.app.state.application.backend
+    ledger = list(backend.ledger)
+    for expected_crop in reversed(crops[:-1]):
+        current = mutate("undo", current["revision"])
+        assert current["crop_rect_full"] == expected_crop
+        np.testing.assert_array_equal(full_mask(current), expected)
+    for expected_crop in crops[1:]:
+        current = mutate("redo", current["revision"])
+        assert current["crop_rect_full"] == expected_crop
+        np.testing.assert_array_equal(full_mask(current), expected)
+
+    brushed = mutate("edits", current["revision"], operation="brush", points=[[2, 3]], radius=0)
+    expected[3, 2] = 255
+    np.testing.assert_array_equal(full_mask(brushed), expected)
+    assert backend.ledger == ledger
+    saved = mutate("accept", brushed["revision"], output_root=str(output),
+                   acknowledge_warnings=[warning["code"] for warning in brushed["warnings"]])
+    assert saved["workflow_state"] == "ACCEPTED"
+    sidecar = json.loads(next(output.glob("*.json")).read_text())
+    assert [op["parameters"]["edge"] for op in sidecar["operations"] if op["kind"] == "extend_edit_edge"] == [
+        "left", "top", "right", "bottom",
+    ]
+    np.testing.assert_array_equal(np.asarray(Image.open(output / sidecar["mask"]["filename"])), expected)
+
+
 def test_work_status_reloads_accepted_output_root_after_service_restart(
     client: TestClient, dataset: Path, tmp_path: Path
 ):

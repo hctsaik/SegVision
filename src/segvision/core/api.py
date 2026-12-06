@@ -36,13 +36,17 @@ from .geometry import (
     CropContext,
     create_crop_context,
     expanded_context,
+    extend_crop_edge,
     extract_crop,
     full_to_crop_box,
+    full_to_crop_point,
     image_boundary_warning,
     image_shape,
     reconstruct_full_mask,
+    restore_work_crop,
     validate_point,
     validate_roi,
+    work_crop_edge_warning,
 )
 from .mask_ops import brush, connected_component, erase, fill_holes, grow, shrink
 from .policy import DEFAULT_POLICY, AnnotationPolicy
@@ -394,6 +398,8 @@ class AnnotationSession:
         self._ensure_open()
         if self._manual_mode:
             raise UnsupportedOperation("model calls are locked after local editing; undo first")
+        if self.context != create_crop_context((self.image_height, self.image_width), self.context.user_roi_full):
+            raise UnsupportedOperation("draw a new search box before running the model on another region")
         started = time.monotonic()
         self._record("proposal_started")
         self._manual_mode = False
@@ -665,6 +671,7 @@ class AnnotationSession:
     def _capture_checkpoint(self, *, points: list[PromptPoint] | None = None) -> dict[str, Any]:
         return {
                 "revision": self.revision,
+                "geometry": (self.context.user_roi_full, self.context.crop_rect_full),
                 "candidates": dict(self._candidates),
                 "current_id": self._current_id,
                 "human_points": list(self._human_points if points is None else points),
@@ -693,6 +700,9 @@ class AnnotationSession:
         self._redo.clear()
 
     def _restore_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        if "geometry" in checkpoint:
+            roi, crop = checkpoint["geometry"]
+            self.context = restore_work_crop((self.image_height, self.image_width), roi, crop)
         self.revision = checkpoint["revision"]
         self._candidates = checkpoint["candidates"]
         self._current_id = checkpoint["current_id"]
@@ -1327,6 +1337,74 @@ class AnnotationSession:
     def expand_roi(self) -> CropContext:
         new_context = expanded_context(self.context)
         return self.update_roi(new_context.user_roi_full)
+
+    def extend_edit_bottom(self, bottom_y_exclusive: int) -> Candidate:
+        return self._extend_edit_edge("bottom", bottom_y_exclusive, "extend_edit_bottom")
+
+    def extend_edit_edge(self, edge: str, coordinate: int) -> Candidate:
+        """Carry the active mask into a larger manual crop without inference."""
+        return self._extend_edit_edge(edge, coordinate, "extend_edit_edge")
+
+    def _extend_edit_edge(self, edge: str, coordinate: int, operation: str) -> Candidate:
+        self._ensure_open()
+        current = self.selected_candidate
+        if current is None or not current.can_local_edit:
+            raise UnsupportedOperation("select an editable mask before extending the work crop")
+        old_crop = self.context.crop_rect_full
+        context = extend_crop_edge(self.context, edge, coordinate)
+        working = self._working_mask
+        if working is None or not np.array_equal(self._compose(working), current.mask):
+            working = current.mask
+        extended = np.zeros(context.shape, dtype=np.bool_)
+        x, y = full_to_crop_point(old_crop[:2], context)
+        height, width = working.shape
+        extended[y : y + height, x : x + width] = working
+
+        was_manual = self._manual_mode
+        self._snapshot()
+        self.context = context
+        self.revision += 1
+        self._working_mask = extended
+        self._model_mask = None
+        self._manual_mode = True
+        mask = self._compose(extended)
+        has_foreground = bool(mask.any())
+        source = CandidateSource.MANUAL_EDIT if has_foreground else CandidateSource.MANUAL_EMPTY
+        warning = work_crop_edge_warning(mask, context)
+        self._candidate_counter += 1
+        candidate = Candidate(
+            f"{self.session_id[:8]}-r{self.revision}-{source.value}-0-{self._candidate_counter}",
+            self.session_id,
+            self.revision,
+            mask,
+            Provenance(GeneratorKind.MANUAL, source, parent_candidate_id=current.candidate_id,
+                       prompt_kind=f"local:{operation}"),
+            False,
+            True,
+            has_foreground,
+            warnings=(warning,) if warning else (),
+            prompt_points=tuple(self._human_points),
+        )
+        self._history[candidate.candidate_id] = candidate
+        self._candidates = {candidate.candidate_id: candidate}
+        self._current_id = candidate.candidate_id
+        self._proposal = ProposalSet(
+            self.session_id, self.revision, (candidate,),
+            uncertainty((candidate,), context.shape, context),
+            self._proposal.diagnostics if self._proposal else ProposalDiagnostics(),
+        )
+        self._operations.append({
+            "sequence": len(self._operations) + 1,
+            "kind": operation,
+            "parameters": (
+                {"previous_bottom_y_exclusive": old_crop[3], "bottom_y_exclusive": context.crop_rect_full[3]}
+                if operation == "extend_edit_bottom"
+                else {"edge": edge, "previous_crop_rect_full": list(old_crop), "crop_rect_full": list(context.crop_rect_full)}
+            ),
+        })
+        if not was_manual:
+            self._record("first_local_edit", candidate_id=candidate.candidate_id, operation=operation)
+        return candidate
 
     def accept(
         self,

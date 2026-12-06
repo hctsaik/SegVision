@@ -1,11 +1,15 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { CutoutPreview } from "./CutoutPreview";
+import { EditCropHandles } from "./EditCropHandles";
 import {
   cssToImage,
+  editCropStrip,
   imageToCss,
   panViewport,
   preserveViewCenter,
   zoomViewportAt,
   ZOOM_STEP,
+  type EditCropEdge,
   type Rect,
   type Viewport,
 } from "./coordinates";
@@ -17,6 +21,9 @@ const OVERLAY_FILL = "rgba(255, 32, 160, 0.22)";
 const OVERLAY_RGB: readonly [number, number, number] = [255, 32, 160];
 const OVERLAY_FILL_A = 18;
 const OVERLAY_EDGE_A = 235;
+const DISAGREEMENT_RGB = [250, 193, 62] as const;
+const CROP_RISK_RGB = [226, 89, 31] as const;
+const tintCache = new WeakMap<HTMLImageElement, { style: string; canvas: HTMLCanvasElement }>();
 const MIN_STAGE = 32;
 const BOX_DRAG_DISTANCE = 4;
 const CORNER_HIT_RADIUS = 12;
@@ -72,6 +79,12 @@ function drawMaskOverlay(
   fillAlpha = OVERLAY_FILL_A,
   edgeAlpha = OVERLAY_EDGE_A,
 ) {
+  const style = `${rgb.join(",")}:${fillAlpha}:${edgeAlpha}`;
+  const cached = tintCache.get(mask);
+  if (cached?.style === style) {
+    ctx.drawImage(cached.canvas, x, y, width, height);
+    return;
+  }
   const layer = document.createElement("canvas");
   layer.width = mask.naturalWidth;
   layer.height = mask.naturalHeight;
@@ -110,7 +123,37 @@ function drawMaskOverlay(
     }
   }
   layerCtx.putImageData(pixels, 0, 0);
+  tintCache.set(mask, { style, canvas: layer });
   ctx.drawImage(layer, x, y, width, height);
+}
+
+function useMaskImage(
+  url: string | null | undefined,
+  onError: ((message: string) => void) | undefined,
+  errorMessage: string,
+) {
+  const [loaded, setLoaded] = useState<{ url: string; image: HTMLImageElement } | null>(null);
+  useEffect(() => {
+    if (!url) {
+      setLoaded(null);
+      return;
+    }
+    const image = new Image();
+    if (url.startsWith("http")) image.crossOrigin = "anonymous";
+    const onLoad = () => {
+      if (image.naturalWidth > 0 && image.naturalHeight > 0) setLoaded({ url, image });
+    };
+    const onFailure = () => onError?.(errorMessage);
+    image.addEventListener("load", onLoad);
+    image.addEventListener("error", onFailure);
+    image.src = url;
+    if (image.complete) onLoad();
+    return () => {
+      image.removeEventListener("load", onLoad);
+      image.removeEventListener("error", onFailure);
+    };
+  }, [url, onError, errorMessage]);
+  return loaded && loaded.url === url ? loaded.image : null;
 }
 
 function drawStrokePreview(
@@ -229,9 +272,13 @@ export function AnnotationCanvas(props: {
   maskUrl?: string | null;
   lockedForegroundUrl?: string | null;
   lockedBackgroundUrl?: string | null;
+  disagreementUrl?: string | null;
+  cropEdgeRiskUrl?: string | null;
   computePhase?: ComputePhase;
   statusText?: string;
   onRoi: (rect: [number, number, number, number]) => void;
+  onExpandRoi?: () => void;
+  onExtendEditEdge?: (edge: EditCropEdge, coordinate: number) => Promise<Rect | null>;
   onPoint: (x: number, y: number, label: number) => void;
   onStroke: (points: number[][], erase: boolean, editRegion?: Rect | null) => void;
   onLockRegion?: (x: number, y: number) => void;
@@ -240,6 +287,11 @@ export function AnnotationCanvas(props: {
   onPromptMove?: (pointId: string, x: number, y: number) => void;
   onPromptMoveDone?: () => void;
   onAssetError?: (message: string) => void;
+  cutoutPreview?: {
+    title: string;
+    onClose: () => void;
+    onSelectCandidate: (candidateId: string) => Promise<boolean>;
+  };
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayRef = useRef<HTMLCanvasElement | null>(null);
@@ -253,10 +305,13 @@ export function AnnotationCanvas(props: {
   const stroke = useRef<number[][]>([]);
   const activePointerId = useRef<number | null>(null);
   const imageSizeRef = useRef<ImageSize | null>(null);
+  const loadedGeometry = useRef<{ sessionId: string | undefined; crop: string } | null>(null);
   const [image, setImage] = useState<HTMLImageElement | null>(null);
-  const [mask, setMask] = useState<HTMLImageElement | null>(null);
-  const [lockedForeground, setLockedForeground] = useState<HTMLImageElement | null>(null);
-  const [lockedBackground, setLockedBackground] = useState<HTMLImageElement | null>(null);
+  const mask = useMaskImage(props.maskUrl, props.onAssetError, "無法載入遮罩。");
+  const lockedForeground = useMaskImage(props.lockedForegroundUrl, props.onAssetError, "無法載入鎖定區塊。");
+  const lockedBackground = useMaskImage(props.lockedBackgroundUrl, props.onAssetError, "無法載入鎖定背景區塊。");
+  const disagreement = useMaskImage(props.disagreementUrl, props.onAssetError, "無法載入候選差異。");
+  const cropEdgeRisk = useMaskImage(props.cropEdgeRiskUrl, props.onAssetError, "無法載入工作區貼邊提示。");
   const [imageSize, setImageSize] = useState<ImageSize | null>(null);
   const [panning, setPanning] = useState(false);
   const [altHeld, setAltHeld] = useState(false);
@@ -282,15 +337,28 @@ export function AnnotationCanvas(props: {
   const fitImage = useViewStore((s) => s.fitImage);
   const frameRoi = useViewStore((s) => s.frameRoi);
   const actualSize = useViewStore((s) => s.actualSize);
+  const userRoi = snapshot?.user_roi_full;
+  const workCrop = snapshot?.crop_rect_full;
+  const editableCrop = workCrop?.length === 4 ? workCrop as Rect : null;
+  const canExtendCrop = Boolean(props.onExtendEditEdge && snapshot?.controls.extend_edit_edge && editableCrop && imageSize && (
+    editableCrop[0] > 0 || editableCrop[1] > 0 || editableCrop[2] < imageSize.width || editableCrop[3] < imageSize.height
+  ));
+  const hasPaddedCrop = Boolean(
+    userRoi?.length === 4 && workCrop?.length === 4 &&
+    workCrop.some((coordinate, index) => coordinate !== userRoi[index]),
+  );
   imageSizeRef.current = imageSize;
 
   useEffect(() => {
     if (tool !== "lock-region") setPendingLock(null);
+    else setMaskVisible(true);
     if (boxGesture.current && boxGesture.current.tool !== tool) {
       boxGesture.current = null;
       setBoxDraft(null);
     }
   }, [tool]);
+
+  useEffect(() => setPendingLock(null), [snapshot?.protocol_session_id, snapshot?.revision, snapshot?.selected_candidate_id]);
 
   useEffect(() => {
     // A pending corner belongs to one image/session and must never leak into
@@ -301,7 +369,7 @@ export function AnnotationCanvas(props: {
     boxGesture.current = null;
     setBoxDraft(null);
     setBoxTip(null);
-  }, [snapshot?.protocol_session_id, props.imageUrl]);
+  }, [snapshot?.protocol_session_id, snapshot?.image_id]);
 
   function fitFullImage(size?: ImageSize | null) {
     const next = size ?? imageSizeRef.current;
@@ -316,7 +384,20 @@ export function AnnotationCanvas(props: {
   }
 
   function viewportAfterImageLoad(size: ImageSize) {
-    const roi = useViewStore.getState().snapshot?.user_roi_full;
+    const current = useViewStore.getState().snapshot;
+    const roi = current?.user_roi_full;
+    const crop = current?.crop_rect_full;
+    const geometry = { sessionId: current?.protocol_session_id, crop: crop?.join(",") ?? "" };
+    const previous = loadedGeometry.current;
+    loadedGeometry.current = geometry;
+    const manualExtension = current?.history?.operations.some(({ kind, status }) =>
+      status === "current" && (kind === "extend_edit_edge" || kind === "extend_edit_bottom"),
+    );
+    if (manualExtension && crop?.length === 4) {
+      if (!previous || previous.sessionId !== geometry.sessionId) fitFullImage(size);
+      else if (previous.crop !== geometry.crop) fitWorkCropIfClipped(crop as Rect, size);
+      return;
+    }
     if (roi && roi.length === 4) {
       frameRoi([roi[0], roi[1], roi[2], roi[3]]);
       return;
@@ -362,65 +443,6 @@ export function AnnotationCanvas(props: {
       next.removeEventListener("error", failed);
     };
   }, [props.imageUrl, props.onAssetError]);
-
-  useEffect(() => {
-    setMask(null);
-    if (!props.maskUrl) {
-      return;
-    }
-    let active = true;
-    const next = new Image();
-    if (props.maskUrl.startsWith("http")) next.crossOrigin = "anonymous";
-    const loaded = () => {
-      if (active && next.naturalWidth > 0 && next.naturalHeight > 0) setMask(next);
-    };
-    const failed = () => {
-      if (!active) return;
-      setMask(null);
-      props.onAssetError?.("無法載入遮罩。");
-    };
-    next.addEventListener("load", loaded);
-    next.addEventListener("error", failed);
-    next.src = props.maskUrl;
-    if (next.complete) loaded();
-    return () => {
-      active = false;
-      next.removeEventListener("load", loaded);
-      next.removeEventListener("error", failed);
-    };
-  }, [props.maskUrl, props.onAssetError]);
-
-  useEffect(() => {
-    let active = true;
-    setLockedForeground(null);
-    if (!props.lockedForegroundUrl) return () => undefined;
-    const next = new Image();
-    if (props.lockedForegroundUrl.startsWith("http")) next.crossOrigin = "anonymous";
-    next.onload = () => {
-      if (active && next.naturalWidth > 0 && next.naturalHeight > 0) setLockedForeground(next);
-    };
-    next.src = props.lockedForegroundUrl;
-    return () => {
-      active = false;
-      next.onload = null;
-    };
-  }, [props.lockedForegroundUrl]);
-
-  useEffect(() => {
-    let active = true;
-    setLockedBackground(null);
-    if (!props.lockedBackgroundUrl) return () => undefined;
-    const next = new Image();
-    if (props.lockedBackgroundUrl.startsWith("http")) next.crossOrigin = "anonymous";
-    next.onload = () => {
-      if (active && next.naturalWidth > 0 && next.naturalHeight > 0) setLockedBackground(next);
-    };
-    next.src = props.lockedBackgroundUrl;
-    return () => {
-      active = false;
-      next.onload = null;
-    };
-  }, [props.lockedBackgroundUrl]);
 
   useEffect(() => {
     const stage = stageRef.current;
@@ -545,12 +567,30 @@ export function AnnotationCanvas(props: {
         props.onAssetError?.("無法顯示鎖定背景區塊。");
       }
     }
-    const crop = snapshot?.crop_rect_full;
-    const roi = snapshot?.user_roi_full;
-    const cropIsRoi =
-      Boolean(crop && roi && crop[0] === roi[0] && crop[1] === roi[1] && crop[2] === roi[2] && crop[3] === roi[3]);
-    if (crop && !cropIsRoi) strokeRect(ctx, [crop[0], crop[1], crop[2], crop[3]], viewport, "#3aa0d8", true);
-  }, [image, imageSize, lockedBackground, lockedForeground, mask, maskVisible, props.onAssetError, snapshot, viewport, viewSize]);
+    if ((hasPaddedCrop || tool === "extend-edit-edge") && workCrop) {
+      strokeRect(ctx, [workCrop[0], workCrop[1], workCrop[2], workCrop[3]], viewport, "#3aa0d8", true);
+    }
+    if (maskVisible && workCrop?.length === 4) {
+      const [x0, y0, x1, y1] = workCrop;
+      const cropWidth = x1 - x0;
+      const cropHeight = y1 - y0;
+      const position = imageToCss(x0, y0, viewport);
+      const overlays = [
+        { image: disagreement, color: DISAGREEMENT_RGB, alpha: 115 },
+        { image: cropEdgeRisk, color: CROP_RISK_RGB, alpha: 235 },
+      ];
+      for (const overlay of overlays) {
+        if (!overlay.image || overlay.image.naturalWidth !== cropWidth || overlay.image.naturalHeight !== cropHeight) continue;
+        try {
+          drawMaskOverlay(ctx, overlay.image, position.x, position.y,
+            cropWidth * viewport.zoom, cropHeight * viewport.zoom, overlay.color, overlay.alpha, overlay.alpha);
+        } catch {
+          props.onAssetError?.("無法顯示遮罩比對提示。");
+        }
+      }
+    }
+  }, [cropEdgeRisk, disagreement, hasPaddedCrop, image, imageSize, lockedBackground, lockedForeground,
+    mask, maskVisible, props.onAssetError, snapshot, tool, viewport, viewSize, workCrop]);
 
   useEffect(() => {
     const overlay = overlayRef.current;
@@ -561,9 +601,10 @@ export function AnnotationCanvas(props: {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, overlay.width, overlay.height);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const focus = snapshot?.user_roi_full;
+    const focus = userRoi;
     if (focus && focus.length === 4) {
-      dimOutsideRegion(ctx, [focus[0], focus[1], focus[2], focus[3]], viewport, viewSize.width, viewSize.height);
+      const crop = hasPaddedCrop && workCrop ? workCrop : focus;
+      dimOutsideRegion(ctx, [crop[0], crop[1], crop[2], crop[3]], viewport, viewSize.width, viewSize.height);
       strokeRect(
         ctx,
         [focus[0], focus[1], focus[2], focus[3]],
@@ -597,7 +638,7 @@ export function AnnotationCanvas(props: {
         tool === "erase" ? "rgba(198, 40, 40, 0.7)" : "rgba(47, 111, 237, 0.7)",
       );
     }
-  }, [boxDraft, brushRadius, draftStroke, editRegion, selectedPromptId, snapshot, tool, viewport, viewSize]);
+  }, [boxDraft, brushRadius, draftStroke, editRegion, hasPaddedCrop, selectedPromptId, snapshot, tool, userRoi, viewport, viewSize, workCrop]);
 
   useEffect(() => {
     const mini = minimapRef.current;
@@ -948,12 +989,40 @@ export function AnnotationCanvas(props: {
     ? imageToCss(pendingLock.x, pendingLock.y, viewport)
     : null;
 
+  function fitWorkCropIfClipped(crop: Rect, size?: ImageSize) {
+    const view = useViewStore.getState();
+    const start = imageToCss(crop[0], crop[1], view.viewport);
+    const end = imageToCss(crop[2], crop[3], view.viewport);
+    if (start.x < 24 || start.y < 24 || end.x > view.viewSize.width - 36 || end.y > view.viewSize.height - 36) fitFullImage(size);
+  }
+
+  function beginCropExtension() {
+    if (!editableCrop || !canExtendCrop) return;
+    if (tool === "extend-edit-edge") {
+      setTool("brush");
+      return;
+    }
+    fitWorkCropIfClipped(editableCrop);
+    setTool("extend-edit-edge");
+  }
+
+  async function applyCropExtension(edge: EditCropEdge, coordinate: number) {
+    if (!editableCrop || !props.onExtendEditEdge) return;
+    const expanded = await props.onExtendEditEdge(edge, coordinate);
+    if (!expanded) return;
+    // Clip the brush to the newly exposed strip to protect the old mask at the seam.
+    const strip = editCropStrip(editableCrop, edge, coordinate);
+    setEditRegion(strip);
+    setTwoPointFirst({ x: strip[0], y: strip[1] });
+    setTwoPointOpposite({ x: strip[2] - 1, y: strip[3] - 1 });
+    fitWorkCropIfClipped(expanded);
+  }
 
   return (
     <div className="viewer">
       <div className="viewer-chrome">
         <p className="viewer-hint" data-testid="region-status">
-          {props.statusText ?? "在缺陷周圍拖曳拉出黃框。遮罩會在這個範圍內計算。"}
+          {props.statusText ?? "在缺陷周圍拖曳拉出黃框，開始產生遮罩。"}
         </p>
         <div className="viewer-actions">
           <span data-testid="viewer-hover" className="viewer-hover">
@@ -1018,6 +1087,32 @@ export function AnnotationCanvas(props: {
           >
             縮放至黃框
           </button>
+          {props.onExpandRoi && (
+            <button
+              type="button"
+              className="btn viewer-fit"
+              data-testid="expand-roi"
+              aria-keyshortcuts="X"
+              title="擴大搜尋範圍並重新產生遮罩（X）"
+              onClick={props.onExpandRoi}
+              disabled={!hasRoi || !snapshot?.controls.roi}
+            >
+              擴大框
+            </button>
+          )}
+          {props.onExtendEditEdge && (
+            <button
+              type="button"
+              className={tool === "extend-edit-edge" ? "btn viewer-fit active" : "btn viewer-fit"}
+              data-testid="extend-edit-edge"
+              aria-pressed={tool === "extend-edit-edge"}
+              title="向外拖曳藍框任一邊，保留目前遮罩並增加筆刷範圍"
+              onClick={beginCropExtension}
+              disabled={!canExtendCrop}
+            >
+              延伸工作框
+            </button>
+          )}
           <button
             type="button"
             className={maskVisible ? "btn viewer-fit active" : "btn viewer-fit"}
@@ -1080,7 +1175,7 @@ export function AnnotationCanvas(props: {
             </button>
           ))}
         </div>
-        {samToolReason && snapshot?.candidates.length ? (
+        {samToolReason && snapshot?.candidates.length && tool !== "lock-region" && tool !== "extend-edit-edge" ? (
           <div className="viewer-tool-note" data-testid="sam-tool-reason">
             <span>{samToolReason}</span>
             {selectedCandidate?.source === "manual_edit" || selectedCandidate?.source === "manual_empty" ? (
@@ -1128,36 +1223,55 @@ export function AnnotationCanvas(props: {
             </button>
           </div>
         ) : null}
-        {pendingLock && pendingLockCss ? (
+        {tool === "lock-region" ? (
           <div
             className="lock-preview"
             data-testid="lock-preview"
-            style={{
-              left: pendingLockCss.x + 0.5 * viewport.zoom,
-              top: pendingLockCss.y + 0.5 * viewport.zoom,
-            }}
           >
-            <span>預覽鎖定此區塊？</span>
-            <button
-              type="button"
-              className="btn accept"
-              data-testid="confirm-lock-region"
-              onClick={() => {
-                props.onLockRegion?.(pendingLock.x, pendingLock.y);
-                setPendingLock(null);
-              }}
-            >
-              確認鎖定
-            </button>
-            <button
-              type="button"
-              className="btn"
-              data-testid="cancel-lock-region"
-              onClick={() => setPendingLock(null)}
-            >
-              取消
-            </button>
+            <span role="status">{pendingLock ? "確認保留剛才點選的區塊？" : "點要保護的粉紅區塊，再按「確認鎖定」。"}</span>
+            {pendingLock ? (
+              <>
+                <button
+                  type="button"
+                  className="btn accept"
+                  data-testid="confirm-lock-region"
+                  onClick={() => {
+                    props.onLockRegion?.(pendingLock.x, pendingLock.y);
+                    setPendingLock(null);
+                  }}
+                >
+                  確認鎖定
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="cancel-lock-region"
+                  onClick={() => setPendingLock(null)}
+                >
+                  取消
+                </button>
+              </>
+            ) : null}
           </div>
+        ) : null}
+        {pendingLockCss && tool === "lock-region" ? (
+          <span aria-hidden="true" className="lock-target" style={{
+            left: pendingLockCss.x + 0.5 * viewport.zoom, top: pendingLockCss.y + 0.5 * viewport.zoom,
+          }} />
+        ) : null}
+        {tool === "extend-edit-edge" && canExtendCrop && editableCrop && imageSize ? (
+          <>
+            <div className="two-point-box-note" role="status">向外拖一邊，放開後用畫筆補新增的部分。</div>
+            <EditCropHandles
+              key={`${snapshot?.protocol_session_id}:${snapshot?.revision}`}
+              crop={editableCrop}
+              imageSize={imageSize}
+              viewport={viewport}
+              viewSize={viewSize}
+              onApply={applyCropExtension}
+              onCancel={() => setTool("brush")}
+            />
+          </>
         ) : null}
         <canvas
           ref={canvasRef}
@@ -1207,6 +1321,7 @@ export function AnnotationCanvas(props: {
               setPanning(true);
               return;
             }
+            if (tool === "extend-edit-edge") return;
             const img = pointForEvent(e);
             if (!img) return;
             if (tool === "roi" || tool === "edit-region") {
@@ -1410,7 +1525,15 @@ export function AnnotationCanvas(props: {
             <span>
               <i className="swatch box" /> 黃框＝搜尋範圍，不是遮罩
             </span>
-            <span>變暗區域不計算</span>
+            {hasPaddedCrop || tool === "extend-edit-edge" ? (
+              <span><i className="swatch crop" /> 藍色虛線＝可補選的工作範圍</span>
+            ) : null}
+            {maskVisible && disagreement ? (
+              <span><i className="swatch disagreement" /> 淺黃＝候選不同的像素</span>
+            ) : null}
+            {maskVisible && cropEdgeRisk ? (
+              <span><i className="swatch crop-edge-risk" /> 橘紅＝碰到工作範圍邊界</span>
+            ) : null}
           </div>
         ) : null}
         {computing ? (
@@ -1449,6 +1572,19 @@ export function AnnotationCanvas(props: {
       <p id={navigationHintId} className="viewer-navigation-hint">
         滾輪以游標位置縮放 · 按住 Option / Alt 拖曳平移 · 選取畫布後可用方向鍵平移
       </p>
+      {props.cutoutPreview ? (
+        <CutoutPreview
+          {...props.cutoutPreview}
+          candidates={snapshot?.candidates ?? []}
+          selectedCandidateId={snapshot?.selected_candidate_id ?? null}
+          image={image}
+          mask={(snapshot?.assets.locked_foreground && !lockedForeground) ||
+            (snapshot?.assets.locked_background && !lockedBackground) ? null : mask}
+          crop={workCrop?.length === 4 ? workCrop as Rect : null}
+          lockedForeground={lockedForeground}
+          lockedBackground={lockedBackground}
+        />
+      ) : null}
     </div>
   );
 }

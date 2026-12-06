@@ -34,7 +34,7 @@ class PersistenceSchemaUnavailable(PersistenceError):
 
 
 _SCHEMA_SHA256 = {
-    "accepted-sidecar.schema.json": "5fb0a631c5b3c2cb392f5e189f152985bdb20ff70181bc9c9d31e9e94af3f760",
+    "accepted-sidecar.schema.json": "ef7572c03e33f13b16c35ceea02721973ae11c5ce1f987e97d6b70c2a3b1c2d6",
     "review-sidecar.schema.json": "d7d458f221cfa5537d177c56722a0b9dbf229903ed2e35106633efee3dfa7147",
 }
 _MASK_FILENAME = re.compile(r"([a-zA-Z0-9_-]{1,80})\.v[1-9][0-9]*\.png")

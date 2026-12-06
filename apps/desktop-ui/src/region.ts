@@ -117,13 +117,13 @@ export function regionStatus(input: {
     return "正在記住這個遮罩，下一張會依外觀尋找…";
   }
   if (input.computePhase === "locking-sam") {
-    return "正在黃框內尋找最多 3 個遮罩…";
+    return "正在依黃框產生最多 3 個遮罩…";
   }
   if (input.prototype?.matched && input.candidateCount > 0) {
     return "已找到相似區域。粉紅＝切割結果。黃框＝搜尋範圍。按 1–3 比較。";
   }
   if (input.prototype?.matched && input.hasRoi) {
-    return "已找到相似區域。遮罩只在這個黃框內計算。";
+    return "已找到相似區域，正在依黃框產生遮罩。";
   }
   if (input.candidateCount > 0) {
     return "粉紅＝切割結果 · 黃框＝搜尋範圍。按 1–3 比較。空白鍵儲存。";
@@ -135,10 +135,10 @@ export function regionStatus(input: {
     return "請開啟圖片資料夾，然後拖曳或點兩個角建立黃框。";
   }
   if (input.workflow === "IMAGE_OPEN" || !input.hasRoi) {
-    return "在缺陷周圍拖曳或點兩個角建立黃框。遮罩在框內計算。";
+    return "在缺陷周圍拖曳或點兩個角建立黃框，開始產生遮罩。";
   }
   if (input.workflow === "PROPOSING" || input.workflow === "REFINE_PENDING") {
-    return "正在黃框內尋找最多 3 個遮罩…";
+    return "正在依黃框產生最多 3 個遮罩…";
   }
   if (input.prototype?.teacher) {
     return "已記住這個遮罩。下一張會依外觀尋找。";

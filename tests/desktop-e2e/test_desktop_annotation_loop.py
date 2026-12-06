@@ -11,10 +11,12 @@ import socket
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
 import pytest
+from nativeapp_grant_fixture import folder_grant_manager
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -368,7 +370,10 @@ def test_chromium_open_overlay_roi_and_persisted_outcome(
 )
 @pytest.mark.parametrize("simulate_clock_discontinuity", [False, True])
 def test_nativeapp_public_same_origin_web_host_reaches_visible_segmentation_flow(
-    dataset: tuple[Path, np.ndarray, np.ndarray], tmp_path: Path, simulate_clock_discontinuity: bool
+    dataset: tuple[Path, np.ndarray, np.ndarray],
+    tmp_path: Path,
+    simulate_clock_discontinuity: bool,
+    request: pytest.FixtureRequest,
 ):
     """Exercise the built React UI through NativeApp's public same-origin web host."""
     pytest.importorskip("playwright.sync_api")
@@ -389,6 +394,15 @@ def test_nativeapp_public_same_origin_web_host_reaches_visible_segmentation_flow
 
     output = tmp_path / "nativeapp-output"
     output.mkdir()
+    labelme_output = tmp_path / "labelme-output"
+    labelme_output.mkdir()
+    fixture_resources = ExitStack()
+    request.addfinalizer(fixture_resources.close)
+    grant_host, _grant_requests = fixture_resources.enter_context(folder_grant_manager(
+        dataset_root, output,
+        dataset_root, output, labelme_output,
+        dataset_root, output,
+    ))
     use_real_model = os.environ.get("SEGVISION_TEST_PREFER_REAL") == "1"
     host_port = _free_port()
     host_url = f"http://127.0.0.1:{host_port}"
@@ -403,6 +417,10 @@ def test_nativeapp_public_same_origin_web_host_reaches_visible_segmentation_flow
             "SEGVISION_OUTPUT": str(output),
             "SEGVISION_PREFER_REAL": "1" if use_real_model else "0",
             "SEGVISION_ACTOR": "scripted_test",
+            "NATIVEAPP_API": grant_host,
+            "NATIVEAPP_APP_ID": "segvision",
+            "NATIVEAPP_INSTANCE_ID": "parity-instance",
+            "NATIVEAPP_INSTANCE_TOKEN": "scripted-grant-fixture",
         }
     )
     if use_real_model:
@@ -467,14 +485,6 @@ def test_nativeapp_public_same_origin_web_host_reaches_visible_segmentation_flow
                 assert health["backend"]["approval_scope"] == "local_evaluation", health
                 assert health["backend"]["release_approved"] is False, health
 
-            picks = [str(dataset_root), str(output)]
-            page.evaluate(
-                """(paths) => {
-                    const queue = [...paths];
-                    window.cimHost.chooseFile = async () => ({ canceled: false, paths: [queue.shift()] });
-                }""",
-                picks,
-            )
             page.get_by_test_id("open-dataset").click()
             try:
                 expect(page.get_by_text("part.png")).to_be_visible(timeout=10_000)
@@ -545,13 +555,6 @@ def test_nativeapp_public_same_origin_web_host_reaches_visible_segmentation_flow
             _wait_http(host_url + "/health", timeout=240 if use_real_model else 45)
             assert host.pid != original_host_pid
             page.goto(host_url)
-            page.evaluate(
-                """(paths) => {
-                    const queue = [...paths];
-                    window.cimHost.chooseFile = async () => ({ canceled: false, paths: [queue.shift()] });
-                }""",
-                picks,
-            )
             with page.expect_response(lambda response: "/v1/drafts/load" in response.url) as restore_response:
                 page.get_by_test_id("open-dataset").click()
             expect(page.get_by_text("part.png")).to_be_visible(timeout=10_000)
@@ -643,9 +646,6 @@ def test_nativeapp_public_same_origin_web_host_reaches_visible_segmentation_flow
             expect(page.get_by_test_id("operation-error")).to_contain_text("已有同名", timeout=30_000)
             assert sidecars[0].read_bytes() == sidecar_bytes
             assert mask_path.read_bytes() == mask_bytes
-            labelme_output = tmp_path / "labelme-output"
-            labelme_output.mkdir()
-            page.evaluate("(path) => { window.cimHost.chooseFile = async () => ({ canceled: false, paths: [path] }); }", str(labelme_output))
             page.get_by_test_id("choose-output").click()
             expect(page.get_by_test_id("output-grant")).to_contain_text("labelme-output", timeout=30_000)
             page.get_by_test_id("labelme-export").click()
@@ -675,14 +675,6 @@ def test_nativeapp_public_same_origin_web_host_reaches_visible_segmentation_flow
             expect(page.get_by_test_id("open-dataset")).to_be_visible()
             assert page.evaluate("window.NATIVEAPP_LOCAL_API") == ""
             assert page.evaluate("Boolean(window.__SEGVISION_CIM_HOST__)") is True
-            picks = [str(dataset_root), str(output)]
-            page.evaluate(
-                """(paths) => {
-                    const queue = [...paths];
-                    window.cimHost.chooseFile = async () => ({ canceled: false, paths: [queue.shift()] });
-                }""",
-                picks,
-            )
             page.get_by_test_id("open-dataset").click()
             expect(page.get_by_text("part.png")).to_be_visible(timeout=10_000)
             page.get_by_text("part.png").click()

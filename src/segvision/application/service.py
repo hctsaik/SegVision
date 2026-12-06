@@ -27,6 +27,7 @@ from segvision.adapters.labelme import (
 from segvision.adapters.png_sidecar import AcceptedStore, ReviewStore, _storage_key
 from segvision.application.qa import analyze_mask
 from segvision.core.api import AnnotationSession, SegVisionEngine
+from segvision.core.candidate_policy import uncertainty
 from segvision.core.errors import PersistenceError
 from segvision.core.geometry import CropContext, reconstruct_full_mask, validate_roi
 from segvision.core.recipe import CVRecipe
@@ -457,14 +458,17 @@ class DesktopApplication:
         mask_token = None
         locked_foreground_token = None
         locked_background_token = None
+        disagreement_mask_token = None
+        crop_edge_risk_mask_token = None
         warnings_by_code: dict[str, dict[str, Any]] = {}
         first_locked = None
         prompt_points: list[dict[str, Any]] = []
         frozen_regions: list[dict[str, Any]] = []
         pass_index = 0
         if core is not None:
-            user_roi = list(core.context.user_roi_full)
-            crop = list(core.context.crop_rect_full)
+            context = core.context
+            user_roi = list(context.user_roi_full)
+            crop = list(context.crop_rect_full)
             first_locked = core.first_roi_locked_at
             prompt_points = [point.to_dict(include_id=True) for point in core.prompt_points]
             frozen_regions = [region.to_dict() for region in core.frozen_regions]
@@ -477,11 +481,13 @@ class DesktopApplication:
                 locked_background_token = self.assets.put_mask(
                     core.locked_background_full, session_id=session_id, revision=revision
                 )
-            selected = core.selected_candidate.candidate_id if core.selected_candidate else None
-            shown = list(core.candidates)
-            if not shown and core.selected_candidate is not None:
-                shown = [core.selected_candidate]
-            shown = shown[:3]
+            active_candidate = core.selected_candidate
+            selected = active_candidate.candidate_id if active_candidate is not None else None
+            shown = list(core.candidates[:3])
+            # Undo and draft restore can expose older candidates ahead of the
+            # active refinement. Keep its card and mask in the bounded snapshot.
+            if active_candidate is not None and not any(c.candidate_id == selected for c in shown):
+                shown = [*shown[:2], active_candidate]
             for c in shown:
                 token = self.assets.put_mask(c.mask, session_id=session_id, revision=revision)
                 if c.candidate_id == selected:
@@ -505,6 +511,18 @@ class DesktopApplication:
                 )
                 for warning in c.warnings:
                     warnings_by_code.setdefault(warning.code, warning.to_dict())
+            # Build the layers from the cards in this snapshot. Undo may restore
+            # an active candidate not present in the original proposal.
+            if shown and all(c.revision == revision and c.mask.shape == context.shape for c in shown):
+                layers = uncertainty(shown, context.shape, context)
+                if layers.disagreement_mask_roi.any():
+                    disagreement_mask_token = self.assets.put_mask(
+                        layers.disagreement_mask_roi, session_id=session_id, revision=revision
+                    )
+                if layers.crop_edge_risk_mask_roi.any():
+                    crop_edge_risk_mask_token = self.assets.put_mask(
+                        layers.crop_edge_risk_mask_roi, session_id=session_id, revision=revision
+                    )
         persist = {key: value for key, value in sess.persist.items() if key != "path"}
         if core is None and sess.saved_annotation is not None:
             kind, saved_mask = sess.saved_annotation
@@ -547,6 +565,8 @@ class DesktopApplication:
                 "mask": mask_token,
                 "locked_foreground": locked_foreground_token,
                 "locked_background": locked_background_token,
+                "disagreement_mask": disagreement_mask_token,
+                "crop_edge_risk_mask": crop_edge_risk_mask_token,
             },
             "first_roi_locked_at": first_locked,
             "timing_measurement_status": core._timing_measurement_status if core is not None else None,
@@ -1536,6 +1556,38 @@ class DesktopApplication:
         return snap
 
     @_exclusive_session_mutation
+    def extend_edit_bottom(
+        self, session_id: str, *, request_id: str, base_revision: int, bottom_y_exclusive: int,
+    ) -> dict[str, Any]:
+        return self._extend_edit_crop(session_id, request_id, base_revision, bottom_y_exclusive, edge=None)
+
+    @_exclusive_session_mutation
+    def extend_edit_edge(
+        self, session_id: str, *, request_id: str, base_revision: int, edge: str, coordinate: int,
+    ) -> dict[str, Any]:
+        return self._extend_edit_crop(session_id, request_id, base_revision, coordinate, edge=edge)
+
+    def _extend_edit_crop(
+        self, session_id: str, request_id: str, base_revision: int, coordinate: int, *, edge: str | None,
+    ) -> dict[str, Any]:
+        cached = self._replay(session_id, request_id)
+        if cached is not None:
+            return cached
+        sess = self.get_session(session_id)
+        if sess.controller is None:
+            raise ProtocolError("validation_failed", "select an editable mask first")
+        self._require_revision(sess, base_revision)
+        if edge is None:
+            sess.controller.extend_edit_bottom(coordinate)
+        else:
+            sess.controller.extend_edit_edge(edge, coordinate)
+        sess.workflow_state = sess.controller.state
+        sess.acknowledged.clear()
+        snap = self.snapshot(session_id)
+        self._remember(session_id, request_id, snap)
+        return snap
+
+    @_exclusive_session_mutation
     def acknowledge_warning(
         self, session_id: str, *, request_id: str, base_revision: int, warning_code: str
     ) -> dict[str, Any]:
@@ -1754,6 +1806,8 @@ class DesktopApplication:
                 "mask": None,
                 "locked_foreground": None,
                 "locked_background": None,
+                "disagreement_mask": None,
+                "crop_edge_risk_mask": None,
             },
             "controls": {"next": sess.workflow_state in _TERMINAL},
             "closed": True,

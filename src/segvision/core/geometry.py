@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -16,6 +16,7 @@ from .errors import InvalidImage, InvalidMask, InvalidPoint, InvalidRoi
 from .types import WarningRecord
 
 DEFAULT_PADDING_FRACTION = 0.10
+EDIT_CROP_EDGES = ("left", "top", "right", "bottom")
 
 
 def _finite_number(v: object) -> bool:
@@ -253,3 +254,40 @@ def expanded_context(context: CropContext) -> CropContext:
 
         raise UnsupportedOperation("CANNOT_EXPAND_AT_IMAGE_BOUNDARY")
     return proposed
+
+
+def extend_crop_bottom(context: CropContext, bottom_y_exclusive: int) -> CropContext:
+    """Extend only the manual work crop, keeping the original prompt box."""
+    return extend_crop_edge(context, "bottom", bottom_y_exclusive)
+
+
+def extend_crop_edge(context: CropContext, edge: str, coordinate: int) -> CropContext:
+    """Move a single manual crop edge outwards within the original image."""
+    if edge not in EDIT_CROP_EDGES:
+        raise InvalidRoi("work-crop edge must be left, top, right, or bottom")
+    if type(coordinate) is not int:
+        raise InvalidRoi("work-crop edge must be an integer source-pixel boundary")
+    index = EDIT_CROP_EDGES.index(edge)
+    limit = context.image_width if index % 2 == 0 else context.image_height
+    boundary = max(0, min(coordinate, limit))
+    previous = context.crop_rect_full[index]
+    outward = boundary < previous if index < 2 else boundary > previous
+    if not outward:
+        raise InvalidRoi(f"work-crop {edge} must move outward within the source image")
+    edges = list(context.crop_rect_full)
+    edges[index] = boundary
+    return replace(context, crop_rect_full=(edges[0], edges[1], edges[2], edges[3]))
+
+
+def restore_work_crop(
+    image_shape_: tuple[int, int],
+    user_roi_full: Sequence[object],
+    crop_rect_full: Sequence[object],
+) -> CropContext:
+    """Validate ordinary padding or a saved outward manual extension."""
+    context = create_crop_context(image_shape_, user_roi_full)
+    declared = validate_roi(crop_rect_full, image_shape_)
+    x0, y0, x1, y1 = context.crop_rect_full
+    if not (declared[0] <= x0 and declared[1] <= y0 and declared[2] >= x1 and declared[3] >= y1):
+        raise InvalidRoi("manual work crop must contain the original padded crop")
+    return replace(context, crop_rect_full=declared)

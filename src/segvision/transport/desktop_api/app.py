@@ -16,6 +16,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from segvision.application.errors import ProtocolError, map_exception
 from segvision.application.protocol import PROTOCOL_VERSION, operations
 from segvision.application.service import DesktopApplication
+from segvision.core.geometry import EDIT_CROP_EDGES
 
 SECRET_HEADER = "x-segvision-launch-secret"
 VERSION_HEADER = "x-segvision-protocol-version"
@@ -421,6 +422,36 @@ def create_app(
             session_id,
             request_id=str(body["request_id"]),
             base_revision=int(body["base_revision"]),
+        )
+
+    @app.post("/v1/sessions/{session_id}/extend-edit-bottom")
+    def extend_edit_bottom(session_id: str, request: Request) -> dict[str, Any]:
+        body = _envelope(_body(request), mutating=True, session_id=session_id)
+        bottom = body.get("bottom_y_exclusive")
+        if type(bottom) is not int:
+            raise ProtocolError("validation_failed", "bottom_y_exclusive must be an integer")
+        return application.extend_edit_bottom(
+            session_id,
+            request_id=str(body["request_id"]),
+            base_revision=int(body["base_revision"]),
+            bottom_y_exclusive=bottom,
+        )
+
+    @app.post("/v1/sessions/{session_id}/extend-edit-edge")
+    def extend_edit_edge(session_id: str, request: Request) -> dict[str, Any]:
+        body = _envelope(_body(request), mutating=True, session_id=session_id)
+        edge = body.get("edge")
+        coordinate = body.get("coordinate")
+        if not isinstance(edge, str) or edge not in EDIT_CROP_EDGES:
+            raise ProtocolError("validation_failed", "edge must be left, top, right, or bottom")
+        if type(coordinate) is not int:
+            raise ProtocolError("validation_failed", "coordinate must be an integer")
+        return application.extend_edit_edge(
+            session_id,
+            request_id=str(body["request_id"]),
+            base_revision=int(body["base_revision"]),
+            edge=edge,
+            coordinate=coordinate,
         )
 
     @app.post("/v1/sessions/{session_id}/acknowledge-warning")

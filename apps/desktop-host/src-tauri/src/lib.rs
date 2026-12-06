@@ -855,6 +855,48 @@ fn sessions_expand_roi(
 }
 
 #[tauri::command]
+fn sessions_extend_edit_bottom(
+    state: State<AppState>,
+    session_id: String,
+    base_revision: i64,
+    bottom_y_exclusive: i64,
+) -> Result<Value, String> {
+    proxy(
+        &state,
+        "POST",
+        &format!("/v1/sessions/{session_id}/extend-edit-bottom"),
+        Some(envelope(json!({
+            "session_id": session_id,
+            "base_revision": base_revision,
+            "bottom_y_exclusive": bottom_y_exclusive
+        }))),
+        &[],
+    )
+}
+
+#[tauri::command]
+fn sessions_extend_edit_edge(
+    state: State<AppState>,
+    session_id: String,
+    base_revision: i64,
+    edge: String,
+    coordinate: i64,
+) -> Result<Value, String> {
+    proxy(
+        &state,
+        "POST",
+        &format!("/v1/sessions/{session_id}/extend-edit-edge"),
+        Some(envelope(json!({
+            "session_id": session_id,
+            "base_revision": base_revision,
+            "edge": edge,
+            "coordinate": coordinate
+        }))),
+        &[],
+    )
+}
+
+#[tauri::command]
 fn sessions_accept(
     state: State<AppState>,
     session_id: String,
@@ -1044,6 +1086,8 @@ pub fn run() {
             updates_verify,
             sessions_begin_manual_empty,
             sessions_expand_roi,
+            sessions_extend_edit_bottom,
+            sessions_extend_edit_edge,
             sessions_accept,
             sessions_needs_review,
             sessions_close,
