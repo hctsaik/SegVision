@@ -1125,6 +1125,11 @@ function Workspace({ client }: { client: HostClient }) {
       <header className="workspace-header">
         <div className="workspace-title">
           <h1>SegVision</h1>
+          {import.meta.env.SEGVISION_BUILD_VERSION && (
+            <span data-testid="build-version" className="pill">
+              版本 {import.meta.env.SEGVISION_BUILD_VERSION}
+            </span>
+          )}
         <span data-testid="engine-state" data-state={engine} className="pill">
           {engineLabel(engine)}
         </span>
