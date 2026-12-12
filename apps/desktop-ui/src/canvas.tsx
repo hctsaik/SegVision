@@ -930,14 +930,14 @@ export function AnnotationCanvas(props: {
       label: "＋ 補選",
       testid: "tool-point",
       enabled: Boolean(snapshot?.controls.refine),
-      title: "在漏選區域點一下；也可用滑鼠右鍵快速排除",
+      title: "可在畫筆修正後繼續補選；已手動畫改的像素會保留",
     },
     {
       id: "point-remove",
       label: "－ 排除",
       testid: "tool-point-remove",
       enabled: Boolean(snapshot?.controls.refine),
-      title: "在誤選區域點一下，告訴 MobileSAM 這裡是背景",
+      title: "可在畫筆修正後繼續排除；已手動畫改的像素會保留",
     },
     {
       id: "prompt-select",
@@ -951,14 +951,18 @@ export function AnnotationCanvas(props: {
       label: "畫筆",
       testid: "tool-brush",
       enabled: Boolean(snapshot?.controls.local_edit || editRegion),
-      title: editRegion ? "在編輯範圍內畫筆修補" : undefined,
+      title: editRegion
+        ? "在編輯範圍內修補；完成後仍可切回 SAM 補選或排除"
+        : "修補後仍可切回 SAM 補選或排除",
     },
     {
       id: "erase",
       label: "擦除",
       testid: "tool-erase",
       enabled: Boolean(snapshot?.controls.local_edit || editRegion),
-      title: editRegion ? "在編輯範圍內擦除" : undefined,
+      title: editRegion
+        ? "在編輯範圍內擦除；完成後仍可切回 SAM 補選或排除"
+        : "擦除後仍可切回 SAM 補選或排除",
     },
     {
       id: "lock-region",

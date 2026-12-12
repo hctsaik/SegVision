@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "change_id": "build-segvision-v1",
-  "specs_sha256": "8ee5ce8ed16d976d7e6bf1839af672ccb1306a6a4f92480e5a12d2818e887ee0",
+  "specs_sha256": "5c50e3463fbe23bf854bc2e8c11622f1efb980d5662a2221d44f00456d7a1530",
   "entries": [
     {
       "capability": "acceptance-observability",
@@ -340,12 +340,11 @@
       "capability": "acceptance-observability",
       "requirement_id": "AOB-R006",
       "scenario_id": "AOB-R006-S04",
-      "scenario_title": "Local-edit lock and Undo oracle",
+      "scenario_title": "Local-edit composition and Undo oracle",
       "planned_test_id": "T-AOB-R006-S04",
       "planned_test_target": "tests/e2e/test_acceptance_observability_scenarios.py::test_aob_r006_s04",
       "test_level": "e2e",
       "e2e_case_ids": [
-        "EDIT-01",
         "EDIT-02"
       ],
       "status": "planned",
@@ -1637,8 +1636,8 @@
       "planned_test_target": "tests/unit/test_annotation_session_scenarios.py::test_ses_r008_s01",
       "test_level": "unit",
       "e2e_case_ids": [
-        "EDIT-01",
-        "MAN-ERASE"
+        "MAN-ERASE",
+        "EDIT-01"
       ],
       "status": "planned",
       "evidence_refs": []
@@ -1667,6 +1666,20 @@
       "test_level": "unit",
       "e2e_case_ids": [
         "EDIT-FILL"
+      ],
+      "status": "planned",
+      "evidence_refs": []
+    },
+    {
+      "capability": "annotation-session",
+      "requirement_id": "SES-R008",
+      "scenario_id": "SES-R008-S04",
+      "scenario_title": "Refine after brush without losing the brush edit",
+      "planned_test_id": "T-SES-R008-S04",
+      "planned_test_target": "tests/e2e/test_refine_and_edit.py::test_edit_02",
+      "test_level": "e2e",
+      "e2e_case_ids": [
+        "EDIT-02"
       ],
       "status": "planned",
       "evidence_refs": []
@@ -2147,12 +2160,12 @@
       "capability": "annotation-workflow",
       "requirement_id": "UIW-R007",
       "scenario_id": "UIW-R007-S01",
-      "scenario_title": "Local operation changes only the current mask",
+      "scenario_title": "Local edits compose with point refinement",
       "planned_test_id": "T-UIW-R007-S01",
       "planned_test_target": "tests/gui/test_annotation_workflow_scenarios.py::test_uiw_r007_s01",
       "test_level": "gui",
       "e2e_case_ids": [
-        "EDIT-01"
+        "EDIT-02"
       ],
       "status": "planned",
       "evidence_refs": []

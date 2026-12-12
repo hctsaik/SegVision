@@ -307,8 +307,14 @@ def restore_checkpoint(engine: SegVisionEngine, image: np.ndarray, image_id: str
         if not isinstance(current, dict) or not isinstance(current.get("candidates"), dict) or (current.get("current_id") is not None and current["current_id"] not in current["candidates"]):
             raise PersistenceError("draft selection is invalid")
         checkpoint_keys = set(core._capture_checkpoint())
+        legacy_checkpoint_keys = checkpoint_keys - {"manual_override_mask", "manual_override_values"}
         for checkpoint in [current, *state["undo"], *state["redo"]]:
-            if not isinstance(checkpoint, dict) or set(checkpoint) not in (checkpoint_keys, checkpoint_keys - {"geometry"}) or not isinstance(checkpoint.get("candidates"), dict):
+            if not isinstance(checkpoint, dict) or set(checkpoint) not in (
+                checkpoint_keys,
+                checkpoint_keys - {"geometry"},
+                legacy_checkpoint_keys,
+                legacy_checkpoint_keys - {"geometry"},
+            ) or not isinstance(checkpoint.get("candidates"), dict):
                 raise PersistenceError("draft history checkpoint is invalid")
             # Older drafts did not store per-checkpoint geometry. They can
             # only contain snapshots of the same ordinary crop.
@@ -318,6 +324,8 @@ def restore_checkpoint(engine: SegVisionEngine, image: np.ndarray, image_id: str
                 checkpoint["geometry"] = (core.context.user_roi_full, core.context.crop_rect_full)
             roi, crop = checkpoint["geometry"]
             context = restore_work_crop(full_shape, roi, crop)
+            checkpoint.setdefault("manual_override_mask", np.zeros(context.shape, dtype=np.bool_))
+            checkpoint.setdefault("manual_override_values", np.zeros(context.shape, dtype=np.bool_))
             if context.user_roi_full != model_context.user_roi_full or (checkpoint is current and context != core.context):
                 raise PersistenceError("draft checkpoint geometry does not match its search box")
             if type(checkpoint["revision"]) is not int or checkpoint["revision"] < 1 or type(checkpoint["manual_mode"]) is not bool or type(checkpoint["pass_index"]) is not int or checkpoint["pass_index"] < 1:
@@ -335,6 +343,10 @@ def restore_checkpoint(engine: SegVisionEngine, image: np.ndarray, image_id: str
                 mask = checkpoint[name]
                 if mask is not None and (not isinstance(mask, np.ndarray) or mask.dtype != np.bool_ or mask.shape != context.shape):
                     raise PersistenceError("draft checkpoint crop mask is invalid")
+            for name in ("manual_override_mask", "manual_override_values"):
+                mask = checkpoint[name]
+                if not isinstance(mask, np.ndarray) or mask.dtype != np.bool_ or mask.shape != context.shape:
+                    raise PersistenceError("draft checkpoint manual override is invalid")
             regions, region_masks = checkpoint["frozen_regions"], checkpoint["frozen_region_full_masks"]
             if not isinstance(regions, dict) or not isinstance(region_masks, dict) or set(regions) != set(region_masks):
                 raise PersistenceError("draft locked region identities differ")

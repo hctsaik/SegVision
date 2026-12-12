@@ -102,7 +102,7 @@ The mandatory functional suite MUST exercise displayed candidate cardinalities z
 - **THEN** the oracle SHALL require deterministic deduplication, ranking, and a maximum of three displayed candidates
 
 ### Requirement: [AOB-R006] Refinement and manual-fallback E2E coverage shall verify backend call semantics
-The mandatory suite SHALL verify that SAM refinement preserves the selected previous state, box, and accumulated points, requests a single output, and adds zero encoder calls. It SHALL also verify that CV-direct and manual candidates reject point refinement, manual-empty starts without a backend call, local editing locks out model mutation, and Undo restores an exact session checkpoint without decoding.
+The mandatory suite SHALL verify that SAM refinement preserves the selected previous state, box, and accumulated points, requests a single output, and adds zero encoder calls. It SHALL also verify that CV-direct and manual-only candidates without retained SAM state reject point refinement, SAM-backed manual edits remain refinable while preserving locally touched pixels, manual-empty starts without a backend call, and Undo restores an exact session checkpoint without decoding.
 
 #### Scenario: [AOB-R006-S01] Multi-round refinement oracle
 - **WHEN** a foreground point and then a background point are applied to a selected SAM candidate
@@ -116,9 +116,9 @@ The mandatory suite SHALL verify that SAM refinement preserves the selected prev
 - **WHEN** zero candidates lead to an empty manual mask, an invalid Accept attempt, a brush stroke, and a valid Accept
 - **THEN** the oracle SHALL show no hidden backend call, no validation-pass event for the empty attempt, manual provenance after the stroke, and a valid final full-image mask
 
-#### Scenario: [AOB-R006-S04] Local-edit lock and Undo oracle
-- **WHEN** a local operation is applied and then undone to a SAM checkpoint
-- **THEN** the oracle SHALL show no model call during edit or Undo, exact mask restoration, and point refinement enabled only after the SAM checkpoint is restored
+#### Scenario: [AOB-R006-S04] Local-edit composition and Undo oracle
+- **WHEN** a local operation is followed by SAM point refinement and then undone
+- **THEN** the oracle SHALL show no model call during the local edit or Undo, one decoder and zero encoders during refinement, retained local pixel values, and exact checkpoint restoration
 
 ### Requirement: [AOB-R007] CV E2E coverage shall verify direct, coarse, invalid, and disabled paths
 The mandatory suite MUST exercise class recipes returning `direct`, `coarse`, and `invalid`, as well as a disabled recipe. It SHALL prove that direct proposals encode zero times, coarse masks enter the backend only as mask prompts and become `sam_cv`, invalid recipes fall back to SAM, disabled recipes are not called, and no path displays more than three candidates.

@@ -5,17 +5,22 @@ from segvision.core.errors import AcceptValidationError, UnsupportedOperation
 from tests.e2e.helpers import make_session
 
 
-def test_local_edit_locks_model_until_undo():
+def test_local_edit_allows_prompt_refine_but_not_a_fresh_proposal():
     session, backend = make_session()
     proposal = session.propose()
     session.select(proposal.candidates[0].candidate_id)
-    session.edit("brush", points=[(2, 2)], radius=0)
-    calls = backend.encode_calls
+    manual = session.edit("brush", points=[(20, 20)], radius=0)
+    assert manual.can_refine
+    encode_calls = backend.encode_calls
+    decode_calls = backend.decode_calls
+    refined = session.refine(manual.candidate_id, (15, 15), 1)
+    assert refined.can_refine
+    assert refined.mask[20, 20]
+    assert backend.encode_calls == encode_calls
+    assert backend.decode_calls == decode_calls + 1
     with pytest.raises(UnsupportedOperation):
         session.propose()
-    session.undo()
-    session.propose()
-    assert backend.encode_calls == calls
+    assert session.undo() is manual
 
 
 def test_empty_manual_candidate_is_not_committable():

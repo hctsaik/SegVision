@@ -44,23 +44,43 @@ def test_ref_unsupported():
     assert p.candidates[0].source.value == "cv_direct"
     with pytest.raises(UnsupportedOperation):
         s.refine(p.candidates[0].candidate_id, (15, 15))
+    manual = s.begin_manual_empty()
+    with pytest.raises(UnsupportedOperation):
+        s.refine(manual.candidate_id, (15, 15))
     assert b.encode_calls == 0
+    assert b.decode_calls == 0
 
 
 def test_edit_01():
     s, b = make_session()
     p = s.propose()
-    s.select(p.candidates[0].candidate_id)
+    selected = s.select(p.candidates[0].candidate_id)
     before = b.decode_calls
     c = s.edit("brush", points=[(2, 2)])
-    assert c.source.value == "manual_edit" and b.decode_calls == before
+    assert c.source.value == "manual_edit" and c.can_refine
+    assert c.provenance.parent_candidate_id == selected.candidate_id
+    assert b.decode_calls == before
 
 
 def test_edit_02():
-    s, _ = make_session()
-    s.propose()
-    s.edit("brush", points=[(2, 2)])
-    assert s.undo() is None
+    s, backend = make_session()
+    proposal = s.propose()
+    selected = s.select(proposal.candidates[0].candidate_id)
+    encode_calls = backend.encode_calls
+    decode_calls = backend.decode_calls
+    manual = s.edit("brush", points=[(20, 20)])
+    assert manual.can_refine and manual.mask[20, 20]
+
+    refined = s.refine(manual.candidate_id, (15, 15), 1)
+    assert refined.can_refine and refined.mask[20, 20]
+    assert backend.encode_calls == encode_calls
+    assert backend.decode_calls == decode_calls + 1
+
+    # Undo restores the composite manual checkpoint without decoding again.
+    assert s.undo() is manual
+    assert s.selected_candidate.mask[20, 20]
+    assert backend.decode_calls == decode_calls + 1
+    assert selected.can_refine
 
 
 def test_edit_grow():

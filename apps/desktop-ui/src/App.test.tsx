@@ -714,15 +714,15 @@ describe("App", () => {
     expect(client.sessionsEdit).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps SAM point tools visible with a Chinese reason after manual editing", async () => {
+  it("keeps SAM point tools enabled on a SAM-backed manual edit", async () => {
     const state = snap({
       workflow_state: "LOCAL_EDITING",
-      controls: { refine: false, local_edit: true },
+      controls: { refine: true, local_edit: true },
       candidates: [
         {
           candidate_id: "manual-1",
           source: "manual_edit",
-          capabilities: { can_refine: false, can_local_edit: true, can_commit: true },
+          capabilities: { can_refine: true, can_local_edit: true, can_commit: true },
           mask_token: "manual-mask",
         },
       ],
@@ -737,40 +737,37 @@ describe("App", () => {
     const client = host(state);
     render(<App host={client} />);
 
-    expect(screen.getByTestId("tool-point")).toBeDisabled();
-    expect(screen.getByTestId("tool-point-remove")).toBeDisabled();
-    expect(screen.getByTestId("sam-tool-reason")).toHaveTextContent("SAM 點選已暫停");
-    expect(screen.getByTestId("sam-tool-reason")).toHaveTextContent("復原");
-    await userEvent.click(screen.getByTestId("return-to-sam"));
-    await waitFor(() => expect(client.sessionsUndo).toHaveBeenCalledWith("s1", 1));
+    expect(screen.getByTestId("tool-point")).toBeEnabled();
+    expect(screen.getByTestId("tool-point-remove")).toBeEnabled();
+    expect(screen.queryByTestId("sam-tool-reason")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByTestId("tool-point"));
+    expect(useViewStore.getState().tool).toBe("point");
+    expect(client.sessionsUndo).not.toHaveBeenCalled();
   });
 
-  it("undoes all consecutive manual strokes before re-enabling SAM", async () => {
+  it("keeps SAM point tools enabled after consecutive manual strokes", async () => {
     const manual = snap({
       workflow_state: "LOCAL_EDITING",
-      controls: { refine: false, local_edit: true },
+      controls: { refine: true, local_edit: true },
       candidates: [
         {
           candidate_id: "manual-2",
           source: "manual_edit",
-          capabilities: { can_refine: false, can_local_edit: true, can_commit: true },
+          capabilities: { can_refine: true, can_local_edit: true, can_commit: true },
           mask_token: "manual-mask-2",
         },
       ],
       selected_candidate_id: "manual-2",
     });
-    const previous = { ...manual, candidates: [{ ...manual.candidates[0], candidate_id: "manual-1" }], selected_candidate_id: "manual-1" };
-    const sam = snap({ controls: { refine: true, local_edit: true } });
     useViewStore.setState({ snapshot: manual, uiError: null, outputGrantId: null, outputDisplayName: null });
     const client = host(manual);
-    client.sessionsUndo = vi.fn()
-      .mockResolvedValueOnce(previous)
-      .mockResolvedValueOnce(sam);
     render(<App host={client} />);
 
-    await userEvent.click(screen.getByTestId("return-to-sam"));
-    await waitFor(() => expect(client.sessionsUndo).toHaveBeenCalledTimes(2));
-    expect(useViewStore.getState().tool).toBe("point");
+    expect(screen.getByTestId("tool-point")).toBeEnabled();
+    expect(screen.getByTestId("tool-point-remove")).toBeEnabled();
+    await userEvent.click(screen.getByTestId("tool-point-remove"));
+    expect(useViewStore.getState().tool).toBe("point-remove");
+    expect(client.sessionsUndo).not.toHaveBeenCalled();
   });
 
   it("offers a true one-pixel pencil option for local repair", async () => {

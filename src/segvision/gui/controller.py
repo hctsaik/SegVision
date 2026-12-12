@@ -262,7 +262,8 @@ class AnnotationController:
         if candidate.source.value in {"manual_edit", "manual_empty"}:
             return (
                 WorkflowState.LOCAL_EDITING
-                if candidate.source.value == "manual_edit" and bool(candidate.mask.any())
+                if candidate.can_refine
+                or (candidate.source.value == "manual_edit" and bool(candidate.mask.any()))
                 else WorkflowState.MANUAL_EMPTY
             )
         if candidate.can_refine:

@@ -71,6 +71,26 @@ def test_checkpoint_restores_multiregion_prompts_ancestry_and_undo_redo():
         assert restored.operation_history == original.operation_history
 
 
+def test_checkpoint_preserves_manual_overrides_across_sam_refinement():
+    image, original = _session()
+    manual = original.edit("erase", points=[(20, 20)])
+    assert manual.can_refine and not manual.mask[20, 20]
+    refined = original.refine(manual.candidate_id, (91, 66), 1)
+    assert refined.can_refine and not refined.mask[20, 20]
+
+    payload = dump_checkpoint(original, workflow="REFINED_READY", acknowledged=[], brush_mode=False)
+    restored, _ = restore_checkpoint(
+        SegVisionEngine(CropAwareFakeBackend()), image, "part", "part", payload, _full(original)
+    )
+    np.testing.assert_array_equal(restored._manual_override_mask, original._manual_override_mask)
+    np.testing.assert_array_equal(restored._manual_override_values, original._manual_override_values)
+    assert restored.selected_candidate.can_refine
+    assert not restored.composited_mask[20, 20]
+
+    continued = restored.refine(restored.selected_candidate.candidate_id, (92, 67), 1)
+    assert continued.can_refine and not continued.mask[20, 20]
+
+
 def test_checkpoint_rejects_legacy_corruption_and_wrong_backend():
     image, original = _session()
     payload = _dump(original)

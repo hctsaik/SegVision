@@ -161,6 +161,11 @@ class AnnotationSession:
         self._locked_background = np.zeros((self.image_height, self.image_width), dtype=np.bool_)
         self._working_mask: np.ndarray | None = None
         self._model_mask: np.ndarray | None = None
+        # Local edits are stored as pixel overrides on top of the latest SAM
+        # result.  That lets users alternate prompt refinement and brush work
+        # without losing pixels they explicitly painted or erased.
+        self._manual_override_mask = np.zeros(self.context.shape, dtype=np.bool_)
+        self._manual_override_values = np.zeros(self.context.shape, dtype=np.bool_)
         self._undo: list[dict[str, Any]] = []
         self._redo: list[dict[str, Any]] = []
         self._manual_mode = False
@@ -331,12 +336,13 @@ class AnnotationSession:
         parent: Candidate | None = None,
         prompt_kind: str = "box",
         points: Sequence[PromptPoint] = (),
+        validation_points: Sequence[PromptPoint] | None = None,
         recipe_result: CVResult | None = None,
     ) -> tuple[Candidate | None, dict[str, object] | None]:
         mask, warnings, reason = validate_candidate_mask(
             raw.mask,
             self.context,
-            [(p.x, p.y, p.label) for p in points],
+            [(p.x, p.y, p.label) for p in (points if validation_points is None else validation_points)],
             self.engine.candidate_policy,
         )
         if reason:
@@ -355,7 +361,8 @@ class AnnotationSession:
                 parent_candidate_id=parent.candidate_id if parent else None,
                 prompt_kind=prompt_kind,
             )
-            can_refine, can_edit, can_commit = False, True, source != CandidateSource.MANUAL_EMPTY
+            can_refine = bool(parent and parent.can_refine and raw.mask_state is not None)
+            can_edit, can_commit = True, source != CandidateSource.MANUAL_EMPTY
         elif source == CandidateSource.MANUAL_EMPTY:
             prov = Provenance(
                 GeneratorKind.MANUAL,
@@ -363,7 +370,8 @@ class AnnotationSession:
                 parent_candidate_id=parent.candidate_id if parent else None,
                 prompt_kind=prompt_kind,
             )
-            can_refine, can_edit, can_commit = False, True, False
+            can_refine = bool(parent and parent.can_refine and raw.mask_state is not None)
+            can_edit, can_commit = True, False
         else:
             prov = Provenance(
                 GeneratorKind.MODEL,
@@ -397,12 +405,16 @@ class AnnotationSession:
     def propose(self) -> ProposalSet:
         self._ensure_open()
         if self._manual_mode:
-            raise UnsupportedOperation("model calls are locked after local editing; undo first")
+            raise UnsupportedOperation(
+                "a new full proposal is unavailable after local editing; continue with point refinement or redraw the ROI"
+            )
         if self.context != create_crop_context((self.image_height, self.image_width), self.context.user_roi_full):
             raise UnsupportedOperation("draw a new search box before running the model on another region")
         started = time.monotonic()
         self._record("proposal_started")
         self._manual_mode = False
+        self._manual_override_mask = np.zeros(self.context.shape, dtype=np.bool_)
+        self._manual_override_values = np.zeros(self.context.shape, dtype=np.bool_)
         self._candidates.clear()
         self._current_id = None
         diagnostics: list[dict[str, object]] = []
@@ -564,6 +576,7 @@ class AnnotationSession:
             x.candidate_id for x in self._proposal.candidates
         }:
             raise StaleRevision(candidate_id)
+        same_candidate = candidate_id == self._current_id
         self._current_id = candidate_id
         if c.source in (
             CandidateSource.SAM_BOX,
@@ -572,6 +585,9 @@ class AnnotationSession:
         ):
             self._working_mask = np.array(c.mask, copy=True)
             self._model_mask = np.array(c.mask, copy=True)
+            if not same_candidate:
+                self._manual_override_mask = np.zeros(self.context.shape, dtype=np.bool_)
+                self._manual_override_values = np.zeros(self.context.shape, dtype=np.bool_)
             self._pass_base_candidate_id = c.candidate_id
             self._human_points.clear()
         self._record("candidate_selected", candidate_id=candidate_id)
@@ -590,8 +606,17 @@ class AnnotationSession:
         self._point_counter += 1
         return PromptPoint(x, y, label, f"point-{self._point_counter}")
 
-    def _compose(self, working_mask: np.ndarray) -> np.ndarray:
+    def _compose(
+        self,
+        working_mask: np.ndarray,
+        *,
+        manual_override_mask: np.ndarray | None = None,
+        manual_override_values: np.ndarray | None = None,
+    ) -> np.ndarray:
         value = np.asarray(working_mask, dtype=np.bool_).copy()
+        override_mask = self._manual_override_mask if manual_override_mask is None else manual_override_mask
+        override_values = self._manual_override_values if manual_override_values is None else manual_override_values
+        value[override_mask] = override_values[override_mask]
         x0, y0, x1, y1 = self.context.crop_rect_full
         locked_foreground = self._locked_foreground[y0:y1, x0:x1]
         locked_background = self._locked_background[y0:y1, x0:x1]
@@ -599,17 +624,40 @@ class AnnotationSession:
         value[locked_background] = False
         return value
 
+    def _points_without_overrides(
+        self, points: Sequence[PromptPoint], override_mask: np.ndarray
+    ) -> tuple[PromptPoint, ...]:
+        x0, y0, _, _ = self.context.crop_rect_full
+        return tuple(
+            point
+            for point in points
+            if not override_mask[point.y - y0, point.x - x0]
+        )
+
+    def _sam_source_for(self, candidate: Candidate) -> CandidateSource | None:
+        sam_sources = {
+            CandidateSource.SAM_BOX,
+            CandidateSource.SAM_SAFE_GRID,
+            CandidateSource.SAM_CV,
+        }
+        current: Candidate | None = candidate
+        visited: set[str] = set()
+        while current is not None and current.candidate_id not in visited:
+            visited.add(current.candidate_id)
+            if current.source in sam_sources and current._mask_state is not None:
+                return current.source
+            parent_id = current.provenance.parent_candidate_id
+            current = self._history.get(parent_id or "")
+        return None
+
     @staticmethod
     def _raw_with_mask(raw: RawMask, mask: np.ndarray) -> RawMask:
         return RawMask(mask, raw.quality, raw.stability, raw.native_index, raw.mask_state)
 
     def refine(self, candidate_id: str, point: Sequence[object], label: int = 1) -> Candidate:
         c = self._candidate(candidate_id)
-        if not c.can_refine or c.source not in (
-            CandidateSource.SAM_BOX,
-            CandidateSource.SAM_SAFE_GRID,
-            CandidateSource.SAM_CV,
-        ):
+        model_source = self._sam_source_for(c)
+        if not c.can_refine or model_source is None:
             raise UnsupportedOperation("candidate cannot refine")
         if self._encoded is None:
             raise StaleRevision("encoded state unavailable")
@@ -639,21 +687,45 @@ class AnnotationSession:
             self._human_points.pop()
             raise UnsupportedOperation("backend returned no refinement mask")
         raw = raws[0]
+        override_mask = self._manual_override_mask.copy()
+        override_values = self._manual_override_values.copy()
+        point_x = p.x - self.context.crop_rect_full[0]
+        point_y = p.y - self.context.crop_rect_full[1]
+        # A new prompt wins at its exact pixel. Other locally edited pixels
+        # remain explicit overrides over the decoded mask.
+        override_mask[point_y, point_x] = False
+        validation_points = self._points_without_overrides(self._human_points, override_mask)
         new, reason = self._make_candidate(
-            self._raw_with_mask(raw, self._compose(raw.mask)),
-            c.source,
+            self._raw_with_mask(
+                raw,
+                self._compose(
+                    raw.mask,
+                    manual_override_mask=override_mask,
+                    manual_override_values=override_values,
+                ),
+            ),
+            model_source,
             parent=c,
             prompt_kind="box+human_points",
             points=self._human_points,
+            validation_points=validation_points,
         )
         if new is None:
             self._human_points.pop()
             reason_code = str((reason or {}).get("reason", "REFINEMENT_REJECTED"))
             raise AcceptValidationError(f"refinement rejected: {reason_code}")
         self._snapshot(points=list(self._human_points[:-1]))
+        self._manual_override_mask = override_mask
+        self._manual_override_values = override_values
         self._working_mask = np.array(raw.mask, copy=True)
         self._model_mask = np.array(raw.mask, copy=True)
-        self._candidates[new.candidate_id] = new
+        if self._manual_mode:
+            # Once manual edits exist, only the composed result is selectable;
+            # presenting its unedited ancestors would make it easy to drop the
+            # explicit pixel overrides by changing candidate.
+            self._candidates = {new.candidate_id: new}
+        else:
+            self._candidates[new.candidate_id] = new
         self._current_id = new.candidate_id
         # Human input invalidates auto grid/fusion presentation by replacing proposal.
         shown = tuple(x for x in self._candidates.values() if x.revision == self.revision)[-3:]
@@ -687,6 +759,8 @@ class AnnotationSession:
                 "locked_background": self._locked_background.copy(),
                 "working_mask": None if self._working_mask is None else self._working_mask.copy(),
                 "model_mask": None if self._model_mask is None else self._model_mask.copy(),
+                "manual_override_mask": self._manual_override_mask.copy(),
+                "manual_override_values": self._manual_override_values.copy(),
                 "encoded": self._encoded,
                 "encoded_fingerprint": self._encoded_fingerprint,
             }
@@ -717,6 +791,12 @@ class AnnotationSession:
         self._locked_background = checkpoint["locked_background"]
         self._working_mask = checkpoint["working_mask"]
         self._model_mask = checkpoint["model_mask"]
+        self._manual_override_mask = checkpoint.get(
+            "manual_override_mask", np.zeros(self.context.shape, dtype=np.bool_)
+        )
+        self._manual_override_values = checkpoint.get(
+            "manual_override_values", np.zeros(self.context.shape, dtype=np.bool_)
+        )
         self._encoded = checkpoint["encoded"]
         self._encoded_fingerprint = checkpoint["encoded_fingerprint"]
         shown = tuple(self._candidates.values())
@@ -757,7 +837,7 @@ class AnnotationSession:
         else:
             if not current.can_local_edit:
                 raise UnsupportedOperation("candidate cannot be locally edited")
-            mask = self._working_mask if self._working_mask is not None else current.mask
+            mask = self._compose(self._working_mask) if self._working_mask is not None else current.mask
             parent = current
         self._snapshot()
         edit_clip = validate_roi(clip_rect, self.context.shape) if clip_rect is not None else None
@@ -785,9 +865,25 @@ class AnnotationSession:
             newmask = shrink(mask)
         elif operation in ("fill", "fill_holes"):
             newmask = fill_holes(mask)
+        override_mask = self._manual_override_mask.copy()
+        override_values = self._manual_override_values.copy()
+        if operation in ("brush", "erase"):
+            touched = brush(np.zeros_like(mask), list(points), radius, True, edit_clip)
+        else:
+            touched = np.logical_xor(mask, newmask)
+        override_mask[touched] = True
+        override_values[touched] = newmask[touched]
+        self._manual_override_mask = override_mask
+        self._manual_override_values = override_values
         self._working_mask = np.array(newmask, copy=True)
         composed = self._compose(newmask)
-        raw = RawMask(composed, 1.0, 1.0, 0, None)
+        raw = RawMask(
+            composed,
+            1.0,
+            1.0,
+            0,
+            parent._mask_state if parent and parent.can_refine else None,
+        )
         c, _reason = self._make_candidate(
             raw,
             CandidateSource.MANUAL_EDIT if newmask.any() else CandidateSource.MANUAL_EMPTY,
@@ -809,9 +905,10 @@ class AnnotationSession:
                     parent_candidate_id=parent.candidate_id if parent else None,
                     prompt_kind=f"local:{operation}",
                 ),
-                False,
+                bool(parent and parent.can_refine and raw.mask_state is not None),
                 True,
                 False,
+                _mask_state=raw.mask_state,
             )
             self._candidate_counter += 1
         self._history[c.candidate_id] = c
@@ -1022,6 +1119,8 @@ class AnnotationSession:
         self._manual_mode = False
         self._working_mask = None
         self._model_mask = None
+        self._manual_override_mask = np.zeros(self.context.shape, dtype=np.bool_)
+        self._manual_override_values = np.zeros(self.context.shape, dtype=np.bool_)
         self._candidates.clear()
         self._current_id = None
         self._proposal = None
@@ -1072,6 +1171,7 @@ class AnnotationSession:
             parent=current,
             prompt_kind="box+human_points:prompt_removed",
             points=remaining,
+            validation_points=self._points_without_overrides(remaining, self._manual_override_mask),
         )
         if new is None:
             reason_code = str((reason or {}).get("reason", "REFINEMENT_REJECTED"))
@@ -1142,17 +1242,32 @@ class AnnotationSession:
             base._mask_state,
         )
         prior = self._capture_checkpoint()
+        override_mask = self._manual_override_mask.copy()
+        override_values = self._manual_override_values.copy()
+        updated_point = next(point for point in updated if point.point_id == point_id)
+        override_mask[
+            updated_point.y - self.context.crop_rect_full[1],
+            updated_point.x - self.context.crop_rect_full[0],
+        ] = False
         try:
             raws = self.engine.backend.decode(self._encoded, prompt, multimask_count=1)
             if not raws:
                 raise UnsupportedOperation("backend returned no prompt replay mask")
             raw = raws[0]
             new, reason = self._make_candidate(
-                self._raw_with_mask(raw, self._compose(raw.mask)),
+                self._raw_with_mask(
+                    raw,
+                    self._compose(
+                        raw.mask,
+                        manual_override_mask=override_mask,
+                        manual_override_values=override_values,
+                    ),
+                ),
                 base.source,
                 parent=current,
                 prompt_kind="box+human_points:prompt_updated",
                 points=updated,
+                validation_points=self._points_without_overrides(updated, override_mask),
             )
             if new is None:
                 reason_code = str((reason or {}).get("reason", "REFINEMENT_REJECTED"))
@@ -1162,6 +1277,8 @@ class AnnotationSession:
             raise
         self._snapshot()
         self._human_points = updated
+        self._manual_override_mask = override_mask
+        self._manual_override_values = override_values
         self._working_mask = np.array(raw.mask, copy=True)
         self._model_mask = np.array(raw.mask, copy=True)
         self._candidates = {new.candidate_id: new}
@@ -1232,6 +1349,8 @@ class AnnotationSession:
         self._manual_mode = True
         self._working_mask = mask.copy()
         self._model_mask = None
+        self._manual_override_mask = np.zeros(self.context.shape, dtype=np.bool_)
+        self._manual_override_values = np.zeros(self.context.shape, dtype=np.bool_)
         self._candidates = {candidate.candidate_id: candidate}
         self._current_id = candidate.candidate_id
         self._proposal = ProposalSet(
@@ -1263,7 +1382,7 @@ class AnnotationSession:
         composed = self._compose(crop_mask)
         source = CandidateSource.MANUAL_EDIT if bool(composed.any()) else CandidateSource.MANUAL_EMPTY
         candidate, _reason = self._make_candidate(
-            RawMask(composed, 1.0, 1.0, 0, {"labelme_import": True}),
+            RawMask(composed, 1.0, 1.0, 0, None),
             source,
             parent=current,
             prompt_kind="labelme_import",
@@ -1331,6 +1450,8 @@ class AnnotationSession:
         self._rebuild_locks()
         self._working_mask = None
         self._model_mask = None
+        self._manual_override_mask = np.zeros(self.context.shape, dtype=np.bool_)
+        self._manual_override_values = np.zeros(self.context.shape, dtype=np.bool_)
         self._record("roi_relocked")
         return self.context
 
@@ -1355,6 +1476,8 @@ class AnnotationSession:
         working = self._working_mask
         if working is None or not np.array_equal(self._compose(working), current.mask):
             working = current.mask
+        else:
+            working = self._compose(working)
         extended = np.zeros(context.shape, dtype=np.bool_)
         x, y = full_to_crop_point(old_crop[:2], context)
         height, width = working.shape
@@ -1366,6 +1489,8 @@ class AnnotationSession:
         self.revision += 1
         self._working_mask = extended
         self._model_mask = None
+        self._manual_override_mask = np.zeros(context.shape, dtype=np.bool_)
+        self._manual_override_values = np.zeros(context.shape, dtype=np.bool_)
         self._manual_mode = True
         mask = self._compose(extended)
         has_foreground = bool(mask.any())
@@ -1429,6 +1554,10 @@ class AnnotationSession:
                 cy = point.y - self.context.crop_rect_full[1]
                 if not (0 <= cy < c.mask.shape[0] and 0 <= cx < c.mask.shape[1]):
                     raise AcceptValidationError("human point is outside the current work crop")
+                if self._manual_override_mask[cy, cx]:
+                    # A later explicit brush/erase at the same pixel supersedes
+                    # that earlier prompt constraint.
+                    continue
                 if bool(c.mask[cy, cx]) != bool(point.label):
                     raise AcceptValidationError("committed mask violates a human point constraint")
         ack = tuple(acknowledge_warnings)

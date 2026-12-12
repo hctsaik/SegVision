@@ -189,7 +189,9 @@ Autonomous execution MUST preserve pre-existing user work, source data, gold dat
 - **AND** any converted output SHALL use a new versioned location or filename
 
 ### Requirement: [AUT-R017] Product-scope prohibitions
-The autonomous agent MUST NOT introduce GPU or cloud inference, VLM, DINO, SAM 2 or SAM 3, HQ-SAM, multi-provider racing, automatic Accept, default fusion, global pixel OR, per-image threshold sliders, multi-class or video behavior, custom-model training, or an additional production inference runtime into v1. It MUST NOT weaken the three-candidate cap, previous-state refinement, local-edit model lock, explicit Accept, Needs Review separation, or CPU/offline requirements.
+The autonomous agent MUST NOT introduce GPU or cloud inference, VLM, DINO, SAM 2 or SAM 3, HQ-SAM, multi-provider racing, automatic Accept, default fusion, global pixel OR, per-image threshold sliders, multi-class or video behavior, custom-model training, or an additional production inference runtime into v1. It MUST NOT weaken the three-candidate cap, previous-state refinement, local-edit pixel preservation, explicit Accept, Needs Review separation, or CPU/offline requirements.
+
+Local edits MAY be followed by point refinement when a SAM mask state is retained. A later model result SHALL preserve each manually touched pixel's explicit foreground or background value; model output MAY update pixels outside those manual overrides.
 
 #### Scenario: [AUT-R017-S01] Failing latency tempts a GPU fallback
 - **WHEN** the selected CPU backend misses a measured target
