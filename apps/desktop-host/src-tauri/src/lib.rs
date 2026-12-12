@@ -746,13 +746,14 @@ fn labelme_export(
     session_id: String,
     output_grant_id: String,
     acknowledge_cleanup: Option<bool>,
+    review_package: Option<bool>,
 ) -> Result<Value, String> {
     let headers = output_headers(&state, Some(&output_grant_id), true)?;
     proxy(
         &state,
         "POST",
         "/v1/labelme/export",
-        Some(envelope(json!({"session_id": session_id, "acknowledge_cleanup": acknowledge_cleanup.unwrap_or(false)}))),
+        Some(envelope(json!({"session_id": session_id, "acknowledge_cleanup": acknowledge_cleanup.unwrap_or(false), "review_package": review_package.unwrap_or(false)}))),
         &headers,
     )
 }
@@ -761,7 +762,10 @@ fn labelme_export(
 fn labelme_import(
     state: State<AppState>,
     session_id: String,
-    document: Value,
+    document: Option<Value>,
+    use_sidecar: Option<bool>,
+    preserve_label: Option<bool>,
+    selected_label: Option<String>,
     label_mapping: Option<Value>,
     decision: Option<String>,
 ) -> Result<Value, String> {
@@ -769,7 +773,7 @@ fn labelme_import(
         &state,
         "POST",
         "/v1/labelme/import",
-        Some(envelope(json!({"session_id": session_id, "document": document, "label_mapping": label_mapping, "decision": decision}))),
+        Some(envelope(json!({"session_id": session_id, "document": document, "use_sidecar": use_sidecar.unwrap_or(false), "preserve_label": preserve_label.unwrap_or(false), "selected_label": selected_label, "label_mapping": label_mapping, "decision": decision}))),
         &[],
     )
 }

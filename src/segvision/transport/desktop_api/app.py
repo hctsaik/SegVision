@@ -567,6 +567,7 @@ def create_app(
             session_id,
             output_root=_output_path(request),
             acknowledge_cleanup=bool(body.get("acknowledge_cleanup", False)),
+            review_package=body.get("review_package") is True,
         )
 
     @app.post("/v1/labelme/import")
@@ -574,7 +575,7 @@ def create_app(
         body = _envelope(_body(request), mutating=True)
         session_id = str(body.get("session_id") or "")
         document = body.get("document")
-        if not isinstance(document, dict):
+        if not isinstance(document, dict) and body.get("use_sidecar") is not True:
             raise ProtocolError("validation_failed", "document is required")
         mapping = body.get("label_mapping")
         if mapping is not None and not isinstance(mapping, dict):
@@ -582,6 +583,9 @@ def create_app(
         return application.labelme_import(
             session_id,
             document,
+            use_sidecar=body.get("use_sidecar") is True,
+            preserve_label=body.get("preserve_label") is True,
+            selected_label=body.get("selected_label"),
             label_mapping={str(key): str(value) for key, value in (mapping or {}).items()},
             decision=str(body["decision"]) if body.get("decision") is not None else None,
         )

@@ -114,6 +114,7 @@ export const useViewStore = create<ViewState>((set) => ({
             ? {
                 kind: snapshot.persist.kind,
                 training_eligible: snapshot.persist.training_eligible,
+                has_labelme_sidecar: snapshot.persist.has_labelme_sidecar,
               }
             : undefined,
         },

@@ -426,3 +426,40 @@ def test_checkpoint_protocol_mismatch_rejects_without_touching_draft(tmp_path: P
     })
     assert response.status_code == 400 and response.json()["code"] == "validation_failed"
     assert {p: p.read_bytes() for p in files} == files
+
+
+def test_import_sidecar_selects_one_class_and_exports_a_separate_review_dataset(tmp_path: Path):
+    _dataset(tmp_path)
+    image = tmp_path / "014.png"
+    original = image.read_bytes()
+    sidecar = image.with_suffix(".json")
+    sidecar.write_text(json.dumps({
+        "imagePath": image.name, "imageHeight": 24, "imageWidth": 32,
+        "shapes": [
+            {"label": "scratch", "shape_type": "rectangle", "points": [[27, 20], [8, 7]]},
+            {"label": "dent", "shape_type": "polygon", "points": [[1, 1], [3, 1], [2, 4]]},
+        ],
+    }))
+    before = sidecar.read_bytes()
+    client = TestClient(create_app(secret=SECRET, actor="scripted_test"))
+    _, first = _open_and_create(client, tmp_path)
+    session = {"session_id": first["protocol_session_id"], "base_revision": 0}
+
+    def post(endpoint, body, headers=None):
+        response = client.post("/v1/labelme/" + endpoint, headers=headers or _headers(),
+                               json={**session, **body, "request_id": _rid()})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    source = {"use_sidecar": True, "preserve_label": True}
+    assert post("import", source)["choose_label"] == ["scratch", "dent"]
+    imported = post("import", {**source, "selected_label": "scratch"})
+    assert imported["snapshot"]["class_id"] == "scratch"
+    assert imported["snapshot"]["workflow_state"] == "LOCAL_EDITING"
+    result = post("export", {"review_package": True}, _headers(**{"X-SegVision-Output-Path": str(tmp_path)}))
+    target = tmp_path / result["package"]
+    assert (target / image.name).read_bytes() == original
+    assert (target / "classes.txt").read_text().splitlines() == ["scratch"]
+    assert len((target / "labels/014.txt").read_text().split()) == 5
+    assert json.loads((target / "014.json").read_text())["shapes"][0]["label"] == "scratch"
+    assert sidecar.read_bytes() == before

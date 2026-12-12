@@ -45,7 +45,7 @@ export type Snapshot = {
   first_roi_locked_at?: number | null;
   timing_measurement_status?: "comparable" | "not_comparable_clock_discontinuity" | null;
   annotation_elapsed_seconds?: number | null;
-  persist?: { kind?: string; training_eligible?: boolean };
+  persist?: { kind?: string; training_eligible?: boolean; has_labelme_sidecar?: boolean };
   controls: Record<string, boolean>;
   last_error?: string | null;
   prototype?: {
@@ -152,8 +152,8 @@ export type HostClient = {
   sessionsUpdatePrompt?(sessionId: string, base: number, promptId: string, x?: number, y?: number, label?: number): Promise<Snapshot>;
   sessionsQa?(sessionId: string): Promise<{ schema_version: number; issues: Array<{ code: string; severity: string; message: string; bbox?: number[] }>; blocking: boolean }>;
   labelmePreview?(sessionId: string): Promise<Record<string, unknown>>;
-  labelmeExport?(sessionId: string, outputGrantId: string, acknowledgeCleanup?: boolean): Promise<Record<string, unknown>>;
-  labelmeImport?(sessionId: string, document: Record<string, unknown>, labelMapping?: Record<string, string>, decision?: "replace" | "cancel"): Promise<Record<string, unknown>>;
+  labelmeExport?(sessionId: string, outputGrantId: string, acknowledgeCleanup?: boolean, reviewPackage?: boolean): Promise<Record<string, unknown>>;
+  labelmeImport?(sessionId: string, document: Record<string, unknown> | null, labelMapping?: Record<string, string>, decision?: "replace" | "cancel", preserveLabel?: boolean, selectedLabel?: string): Promise<Record<string, unknown>>;
   draftsInspect?(datasetId: string, itemId: string): Promise<Record<string, unknown>>;
   draftsFlush?(sessionId: string, base: number): Promise<Snapshot>;
   draftsLoad?(datasetId: string, itemId: string, draftId?: string, sessionId?: string): Promise<Record<string, unknown>>;
@@ -370,12 +370,13 @@ function createHttpHost(baseUrl: string, secret: string, folders: HttpFolderAcce
       }),
     sessionsQa: (sessionId) => post(`/v1/sessions/${sessionId}/qa`, {}),
     labelmePreview: (sessionId) => post("/v1/labelme/preview", { session_id: sessionId }),
-    labelmeExport: (sessionId, _outputGrantId, acknowledgeCleanup = false) => post("/v1/labelme/export", { session_id: sessionId, acknowledge_cleanup: acknowledgeCleanup }),
-    labelmeImport: (sessionId, document, labelMapping, decision) =>
+    labelmeExport: (sessionId, _outputGrantId, acknowledgeCleanup = false, reviewPackage = false) => post("/v1/labelme/export", { session_id: sessionId, acknowledge_cleanup: acknowledgeCleanup, review_package: reviewPackage }),
+    labelmeImport: (sessionId, document, labelMapping, decision, preserveLabel, selectedLabel) =>
       post("/v1/labelme/import", {
         session_id: sessionId,
         document,
         label_mapping: labelMapping,
+        use_sidecar: document === null, preserve_label: preserveLabel, selected_label: selectedLabel,
         decision,
       }),
     draftsLoad: (datasetId, itemId, draftId, sessionId) =>
@@ -499,10 +500,10 @@ export function createTauriHost(): HostClient {
       }),
     sessionsQa: (sessionId) => tauriInvoke("sessions_qa", { session_id: sessionId }),
     labelmePreview: (sessionId) => tauriInvoke("labelme_preview", { session_id: sessionId }),
-    labelmeExport: (sessionId, outputGrantId, acknowledgeCleanup = false) =>
-      tauriInvoke("labelme_export", { session_id: sessionId, output_grant_id: outputGrantId, acknowledge_cleanup: acknowledgeCleanup }),
-    labelmeImport: (sessionId, document, labelMapping, decision) =>
-      tauriInvoke("labelme_import", { session_id: sessionId, document, label_mapping: labelMapping ?? null, decision: decision ?? null }),
+    labelmeExport: (sessionId, outputGrantId, acknowledgeCleanup = false, reviewPackage = false) =>
+      tauriInvoke("labelme_export", { session_id: sessionId, output_grant_id: outputGrantId, acknowledge_cleanup: acknowledgeCleanup, review_package: reviewPackage }),
+    labelmeImport: (sessionId, document, labelMapping, decision, preserveLabel, selectedLabel) =>
+      tauriInvoke("labelme_import", { session_id: sessionId, document, label_mapping: labelMapping ?? null, decision: decision ?? null, use_sidecar: document === null, preserve_label: preserveLabel, selected_label: selectedLabel }),
     draftsInspect: (datasetId, itemId) =>
       tauriInvoke("drafts_inspect", { dataset_id: datasetId, item_id: itemId }),
     draftsFlush: (sessionId, base) =>
@@ -646,8 +647,8 @@ export function createCimShellHost(baseUrl: string, secret: string): HostClient 
       live().sessionsUpdatePrompt!(sessionId, base, promptId, x, y, label),
     sessionsQa: (sessionId) => live().sessionsQa!(sessionId),
     labelmePreview: (sessionId) => live().labelmePreview!(sessionId),
-    labelmeExport: (sessionId, outputGrantId, acknowledgeCleanup) => live().labelmeExport!(sessionId, outputGrantId, acknowledgeCleanup),
-    labelmeImport: (sessionId, document, labelMapping, decision) => live().labelmeImport!(sessionId, document, labelMapping, decision),
+    labelmeExport: (sessionId, outputGrantId, acknowledgeCleanup, reviewPackage) => live().labelmeExport!(sessionId, outputGrantId, acknowledgeCleanup, reviewPackage),
+    labelmeImport: (sessionId, document, labelMapping, decision, preserveLabel, selectedLabel) => live().labelmeImport!(sessionId, document, labelMapping, decision, preserveLabel, selectedLabel),
     draftsLoad: (datasetId, itemId, draftId, sessionId) => live().draftsLoad!(datasetId, itemId, draftId, sessionId),
     draftsFlush: (sessionId, base) => live().draftsFlush!(sessionId, base),
     draftsDiscard: (datasetId, itemId, draftId) => live().draftsDiscard!(datasetId, itemId, draftId),

@@ -131,3 +131,14 @@ def test_labelme_import_rejects_unsupported_shape():
             image_width=4,
             image_height=4,
         )
+
+
+def test_rectangles_touching_image_edges_use_the_same_pixel_centres_as_polygons():
+    rectangle = {"imageWidth": 8, "imageHeight": 6, "shapes": [
+        {"shape_type": "rectangle", "label": "scratch", "points": [[8, 6], [3, 2]]},
+    ]}
+    mask, meta = rasterize_labelme(rectangle, image_width=8, image_height=6)
+    expected = np.zeros((6, 8), dtype=bool)
+    expected[2:, 3:] = True
+    np.testing.assert_array_equal(mask, expected)
+    assert meta["labels"] == ["scratch"]

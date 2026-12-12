@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import shutil
 import threading
 import time
 import os
@@ -16,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from PIL import Image
 
 from segvision.adapters.drafts import DraftStore
 from segvision.adapters.labelme import (
@@ -25,6 +28,7 @@ from segvision.adapters.labelme import (
     rasterize_labelme,
 )
 from segvision.adapters.png_sidecar import AcceptedStore, ReviewStore, _storage_key
+from segvision.adapters.yolo_review import write_yolo_review
 from segvision.application.qa import analyze_mask
 from segvision.core.api import AnnotationSession, SegVisionEngine
 from segvision.core.candidate_policy import uncertainty
@@ -37,7 +41,7 @@ from segvision.runtime.jobs import Job, JobResult, JobRunner
 
 from .assets import AssetStore
 from .backend import default_backend
-from .datasets import Dataset, DatasetItem, open_dataset, read_gold, read_item_image
+from .datasets import Dataset, DatasetItem, open_dataset, open_dataset_file, read_gold, read_item_image
 from .errors import ProtocolError, map_exception
 from .protocol import EVENT_KINDS, PROTOCOL_VERSION, event_validator
 
@@ -575,7 +579,7 @@ class DesktopApplication:
                 if core is not None and core._timing_measurement_status == "comparable" and first_locked is not None
                 else None
             ),
-            "persist": persist,
+            "persist": {**persist, "has_labelme_sidecar": sess.item.path.with_suffix(".json").is_file() and not sess.item.path.with_suffix(".json").is_symlink()},
             "controls": controls,
             "last_error": sess.last_error,
             "prototype": sess.prototype_status,
@@ -1212,6 +1216,7 @@ class DesktopApplication:
         *,
         output_root: str | None = None,
         acknowledge_cleanup: bool = False,
+        review_package: bool = False,
     ) -> dict[str, Any]:
         sess = self.get_session(session_id)
         if not output_root:
@@ -1236,6 +1241,26 @@ class DesktopApplication:
             image_path=sess.item.path.name,
             label=sess.class_id or "Defect",
         )
+        if review_package:
+            # Publish the whole dataset at once; an existing user's sidecar is never replaced.
+            destination = Path(output_root)
+            stem = sess.item.path.stem[:60]
+            package = destination / f"{stem}-review-{uuid.uuid4().hex[:10]}"
+            with tempfile.TemporaryDirectory(prefix=".segvision-", dir=destination) as staging:
+                folder = Path(staging) / "dataset"
+                folder.mkdir()
+                image = folder / sess.item.path.name
+                with open_dataset_file(self._datasets[sess.dataset_id].root, sess.item.path) as source, image.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+                with Image.open(image) as decoded:
+                    if not np.array_equal(np.asarray(decoded.convert("RGB")), sess.image):
+                        raise ProtocolError("validation_failed", "原圖已變更，請重新載入後再匯出。")
+                target = image.with_suffix(".json")
+                target.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                write_yolo_review(folder, image.name, document)
+                folder.rename(package)
+            return {"package": package.name, "path": f"{package.name}/{target.name}",
+                    "label": sess.class_id, "shape_count": len(document["shapes"])}
         target = __import__("pathlib").Path(output_root) / f"{sess.item.path.stem}.json"
         target.parent.mkdir(parents=True, exist_ok=True)
         temporary = None
@@ -1271,14 +1296,28 @@ class DesktopApplication:
     def labelme_import(
         self,
         session_id: str,
-        document: dict[str, Any],
+        document: dict[str, Any] | None,
         *,
+        use_sidecar: bool = False,
+        preserve_label: bool = False,
+        selected_label: str | None = None,
         label_mapping: dict[str, str] | None = None,
         decision: str | None = None,
     ) -> dict[str, Any]:
         sess = self.get_session(session_id)
         if sess.workflow_state in _TERMINAL:
             raise ProtocolError("validation_failed", "cannot import into a terminal session")
+        if use_sidecar:
+            sidecar = sess.item.path.with_suffix(".json")
+            try:
+                with open_dataset_file(self._datasets[sess.dataset_id].root, sidecar) as stream:
+                    if os.fstat(stream.fileno()).st_size > 16 * 1024 * 1024:
+                        raise ValueError("同名標註檔過大。")
+                    document = json.load(stream)
+            except (OSError, ValueError) as exc:
+                raise ProtocolError("validation_failed", "無法讀取這張圖片旁的 LabelMe JSON。") from exc
+        if not isinstance(document, dict):
+            raise ProtocolError("validation_failed", "需要有效的 LabelMe JSON。")
         expected_path = sess.item.path.relative_to(self._datasets[sess.dataset_id].root).as_posix()
         supplied_path = str(document.get("imagePath") or "").replace("\\", "/")
         allowed_paths = {expected_path, sess.item.path.name}
@@ -1288,9 +1327,25 @@ class DesktopApplication:
             raise ProtocolError("validation_failed", "目前有未儲存草稿，請先選擇取代或取消匯入。")
         if decision == "cancel":
             return {"session_id": session_id, "cancelled": True, "snapshot": self.snapshot(session_id)}
-        labels = [str(shape.get("label") or "") for shape in document.get("shapes", []) if isinstance(shape, dict)]
+        shapes = document.get("shapes")
+        if not isinstance(shapes, list) or not all(isinstance(shape, dict) and isinstance(shape.get("label"), str) for shape in shapes):
+            raise ProtocolError("validation_failed", "LabelMe 圖形或類別無效。")
+        labels = [shape["label"] for shape in shapes]
+        if preserve_label:
+            choices = list(dict.fromkeys(labels))
+            if not choices or any(not name.strip() or len(name) > 64 or any(ord(c) < 32 for c in name) for name in choices):
+                raise ProtocolError("validation_failed", "LabelMe 類別無效。")
+            if len(choices) > 1 and selected_label is None:
+                return {"session_id": session_id, "choose_label": choices}
+            selected_label = selected_label or choices[0]
+            if selected_label not in choices:
+                raise ProtocolError("validation_failed", "選取的類別不在這份 LabelMe 標註中。")
+            document = {**document, "shapes": [shape for shape in shapes if shape["label"] == selected_label]}
+            labels = [selected_label]
         configured = self._labels_by_dataset.get(sess.dataset_id, ())
         allowed_labels = {sess.class_id, "Defect"}
+        if preserve_label:
+            allowed_labels.add(selected_label)
         allowed_labels.update(
             value
             for label in configured
@@ -1320,11 +1375,19 @@ class DesktopApplication:
             )
         except (TypeError, ValueError) as exc:
             raise ProtocolError("validation_failed", str(exc)) from exc
+        mask_labels = set(meta["labels"])
+        if len(mask_labels) != 1 or not mask.any():
+            raise ProtocolError("validation_failed", "請選取單一類別且範圍包含像素的標註。")
+        imported_label = next(iter(mask_labels))
+        if sess.core is not None:
+            x0, y0, x1, y1 = sess.core.context.crop_rect_full
+            if mask[y0:y1, x0:x1].sum() != mask.sum():
+                raise ProtocolError("validation_failed", "標註超出目前工作區，請先擴大工作區。")
         # A valid import always becomes a new editable core candidate.  A
         # session opened before ROI selection uses the full image as its
         # initial work area; no encoder/decoder call is needed for this path.
         if sess.core is None:
-            class_id = sess.class_id or "Defect"
+            class_id = imported_label
             roi = [0, 0, sess.image.shape[1], sess.image.shape[0]]
             core = self.engine.start(
                 sess.image, sess.item.image_id, class_id, roi, CVRecipe.disabled(class_id)
@@ -1336,6 +1399,7 @@ class DesktopApplication:
             )
         assert sess.core is not None and sess.controller is not None
         sess.core.import_mask(mask)
+        sess.core.class_id = sess.class_id = imported_label
         sess.controller.state = WorkflowState.LOCAL_EDITING
         sess.workflow_state = sess.controller.state
         import hashlib

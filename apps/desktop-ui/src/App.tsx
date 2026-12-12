@@ -274,6 +274,7 @@ function Workspace({ client }: { client: HostClient }) {
   // "Dropbox") so unlocking never silently targets the last region.
   const [selectedFrozenRegionId, setSelectedFrozenRegionId] = useState<string | null>(null);
   const [qaResult, setQaResult] = useState<Snapshot["qa"] | null>(null);
+  const [labelChoice, setLabelChoice] = useState<{ sessionId: string; document: Record<string, unknown> | null; choices: string[] } | null>(null);
   const [labelmePreview, setLabelmePreview] = useState<Record<string, unknown> | null>(null);
   const [labelmeCleanupAcknowledged, setLabelmeCleanupAcknowledged] = useState(false);
   const [labelmeReplaceDraft, setLabelmeReplaceDraft] = useState(false);
@@ -924,7 +925,7 @@ function Workspace({ client }: { client: HostClient }) {
       .catch((error) => setUiError(operatorMessage(error)));
   }
 
-  async function exportLabelMe() {
+  async function exportLabelMe(reviewPackage = false) {
     const current = useViewStore.getState().snapshot;
     if (!current || !client.labelmeExport) return;
     const grant = await ensureOutputGrant();
@@ -932,29 +933,47 @@ function Workspace({ client }: { client: HostClient }) {
     setUiError(null);
     setSaveNote(null);
     try {
-      const result = await client.labelmeExport(current.protocol_session_id, grant, labelmeCleanupAcknowledged);
-      setSaveNote(`LabelMe JSON 已輸出：${String(result.path ?? "完成")}`);
+      const result = await client.labelmeExport(current.protocol_session_id, grant, labelmeCleanupAcknowledged, reviewPackage);
+      setSaveNote(reviewPackage ? `已匯出資料夾「${String(result.package)}」。可在 Annotation 或 CV Image Viewer 開啟。` : `LabelMe JSON 已輸出：${String(result.path ?? "完成")}`);
+    } catch (error) {
+      setUiError(operatorMessage(error));
+    }
+  }
+
+  async function importLabelMe(document: Record<string, unknown> | null, selectedLabel?: string) {
+    const current = useViewStore.getState().snapshot;
+    if (!current || !client.labelmeImport) return;
+    setLabelChoice(null);
+    setUiError(null);
+    try {
+      const result = await client.labelmeImport(
+        current.protocol_session_id,
+        document,
+        undefined,
+        labelmeReplaceDraft ? "replace" : undefined,
+        true, selectedLabel,
+      );
+      if (useViewStore.getState().snapshot?.protocol_session_id !== current.protocol_session_id) return;
+      if (Array.isArray(result.choose_label)) {
+        setLabelChoice({ sessionId: current.protocol_session_id, document, choices: result.choose_label.map(String) });
+        return;
+      }
+      if (result.snapshot) applySnapshot(result.snapshot as Snapshot);
+      setSaveNote("LabelMe 標註已匯入為可編輯草稿。");
+      setLabelmeReplaceDraft(false);
     } catch (error) {
       setUiError(operatorMessage(error));
     }
   }
 
   async function importLabelMeFile(file: File | undefined) {
-    const current = useViewStore.getState().snapshot;
-    if (!file || !current || !client.labelmeImport) return;
+    if (!file) return;
+    const session = useViewStore.getState().snapshot?.protocol_session_id;
     try {
       const parsed = JSON.parse(await file.text()) as Record<string, unknown>;
-      const result = await client.labelmeImport(
-        current.protocol_session_id,
-        parsed,
-        undefined,
-        labelmeReplaceDraft ? "replace" : undefined,
-      );
-      if (result.snapshot) applySnapshot(result.snapshot as Snapshot);
-      setSaveNote("LabelMe 標註已匯入為可編輯草稿。");
-      setLabelmeReplaceDraft(false);
-    } catch (error) {
-      setUiError(operatorMessage(error));
+      if (session === useViewStore.getState().snapshot?.protocol_session_id) await importLabelMe(parsed);
+    } catch {
+      setUiError("無法讀取這份 LabelMe JSON。");
     }
   }
 
@@ -1222,6 +1241,17 @@ function Workspace({ client }: { client: HostClient }) {
               {folderAction === "output" ? "選取儲存資料夾…" : outputGrantId ? "更改儲存資料夾" : "設定儲存資料夾"}
             </button>
           </div>
+            {snapshot?.assets.mask && <button type="button" className="btn header-btn" data-testid="labelme-review-package"
+              title="匯出原圖、目前類別的 LabelMe 多邊形，以及 CV Image Viewer 使用的 YOLO 外接框。"
+              onClick={() => void exportLabelMe(true)}>匯出給 Annotation / CV Image Viewer</button>}
+            {snapshot?.persist?.has_labelme_sidecar && <button type="button" className="btn header-btn"
+              data-testid="labelme-import-sidecar" onClick={() => void importLabelMe(null)}>匯入同名 LabelMe</button>}
+            {labelChoice && labelChoice.sessionId === snapshot?.protocol_session_id && <label>
+              選擇要編輯與匯出的類別
+              <select aria-label="選擇要編輯與匯出的類別" value="" onChange={event => {
+                if (event.target.value) void importLabelMe(labelChoice.document, event.target.value);
+              }}><option value="">選擇類別</option>{labelChoice.choices.map(name => <option key={name} value={name}>{name}</option>)}</select>
+            </label>}
           {folderNotice ? <span className="workspace-notice" role="status">{folderNotice}</span> : null}
         </div>
         {displayedError ? (
