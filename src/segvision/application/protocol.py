@@ -36,6 +36,8 @@ SNAPSHOT_MUTATING = frozenset(
         "sessions.propose",
         "sessions.select",
         "sessions.refine",
+        "sessions.repair_apply",
+        "sessions.revision_draft",
         "sessions.delete_prompt",
         "sessions.lock_region",
         "sessions.unlock_region",

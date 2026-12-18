@@ -14,7 +14,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .common import hashed_path, maintained_tree_hash, repo_root, sha256_bytes, sha256_file, source_identity
+from .common import (
+    hashed_path,
+    repo_root,
+    sha256_bytes,
+    sha256_file,
+    source_identity,
+)
 
 
 def _now() -> str:
@@ -32,7 +38,7 @@ def _openspec_hash(change_dir: Path) -> str:
 
 
 def _ram_bytes() -> int:
-    if os.name == "nt":
+    if sys.platform == "win32":
         import ctypes
 
         class MemoryStatus(ctypes.Structure):

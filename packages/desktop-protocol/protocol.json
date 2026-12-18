@@ -281,6 +281,30 @@
       "method": "GET",
       "path": "/v1/assets/{token}",
       "mutating": false
+    },
+    {
+      "name": "sessions.repair_preview",
+      "method": "POST",
+      "path": "/v1/sessions/{session_id}/repair-preview",
+      "mutating": false
+    },
+    {
+      "name": "sessions.repair_apply",
+      "method": "POST",
+      "path": "/v1/sessions/{session_id}/repair-apply",
+      "mutating": true
+    },
+    {
+      "name": "sessions.compare_masks",
+      "method": "POST",
+      "path": "/v1/sessions/{session_id}/compare-masks",
+      "mutating": false
+    },
+    {
+      "name": "sessions.revision_draft",
+      "method": "POST",
+      "path": "/v1/sessions/{session_id}/revision-draft",
+      "mutating": true
     }
   ]
 }

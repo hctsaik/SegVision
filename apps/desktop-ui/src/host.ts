@@ -1,7 +1,58 @@
 import { PROTOCOL_VERSION } from "./protocol";
 import type { EditCropEdge } from "./coordinates";
 
+export type QaIssue = {
+  code: string;
+  severity: string;
+  message: string;
+  bbox?: number[];
+  issue_id?: string;
+  action?: string;
+  reference_id?: string;
+  measured?: Record<string, unknown>;
+  area?: number;
+};
+export type QaResult = { schema_version: number; issues: QaIssue[]; blocking: boolean; has_mask?: boolean };
+export type RepairInput = {
+  candidate_id: string;
+  issue_id: string;
+  action: string;
+  reference_id?: string;
+  clip_rect?: number[] | null;
+};
+export type RepairPreview = {
+  preview_id: string;
+  action: string;
+  bbox: number[];
+  pixels: number;
+  difference_preview: string;
+  issue_id: string;
+  base_revision: number;
+};
+type MaskSource = {version: string; sha256: string; mask_token: string};
+export type MaskComparison = {
+  comparison_id: string;
+  image_id: string;
+  class_id: string;
+  source_sha256: string;
+  prediction: MaskSource;
+  reference: MaskSource | null;
+  metrics: {
+    fp: number;
+    fn: number;
+    iou: number;
+    dice: number;
+    boundary_f1: number;
+    tolerance_px: number;
+    fp_bbox: number[] | null;
+    fn_bbox: number[] | null;
+    fp_token: string;
+    fn_token: string;
+  } | null;
+};
+
 export type Snapshot = {
+  review_reason?: string;
   protocol_session_id: string;
   workflow_state: string;
   revision: number;
@@ -69,8 +120,8 @@ export type Snapshot = {
       parameters?: Record<string, unknown>;
     }>;
   };
-  draft?: { draft_id?: string; state?: string; dirty?: boolean; resumable?: boolean; error?: string | null };
-  qa?: { schema_version?: number; issues?: Array<{ code: string; severity: string; message: string; bbox?: number[] }>; blocking?: boolean };
+  draft?: { source?: Record<string, unknown>; draft_id?: string; state?: string; dirty?: boolean; resumable?: boolean; error?: string | null };
+  qa?: Partial<QaResult>;
 };
 
 export type LoadedAsset = {
@@ -102,6 +153,21 @@ export type DatasetWorkStatus = {
 
 export type FolderGrantKind = "dataset" | "output";
 
+export type AnnotationHandoffTask = {
+  originApp?: "cv-image-viewer";
+  taskId: string;
+  name: string;
+  image: Blob;
+  annotation: Record<string, unknown>;
+};
+
+export type OpenedAnnotationHandoff = {
+  dataset_id: string;
+  item: DatasetItemSummary;
+  snapshot: Snapshot;
+  choose_label: string[];
+};
+
 export type HostClient = {
   engineHealth(): Promise<{
     ready: boolean;
@@ -110,6 +176,10 @@ export type HostClient = {
   }>;
   engineRestart?(): Promise<{ state: string; restarted: boolean }>;
   pickerOpenFolder(kind: FolderGrantKind): Promise<{ grant_id: string; display_name: string }>;
+  openAnnotationHandoff?(task: AnnotationHandoffTask): Promise<OpenedAnnotationHandoff>;
+  annotationHandoffResult?(
+    taskId: string, sessionId: string, revision: number, candidateId: string, acknowledgeCleanup: boolean,
+  ): Promise<{ label: string; annotation: Record<string, unknown> }>;
   datasetsOpen(grantId: string): Promise<{ dataset_id: string; class_id: string; item_count: number }>;
   datasetsListItems(datasetId: string, cursor?: string | null): Promise<{
     items: DatasetItemSummary[];
@@ -150,7 +220,11 @@ export type HostClient = {
   sessionsUndo(sessionId: string, base: number): Promise<Snapshot>;
   sessionsRedo?(sessionId: string, base: number): Promise<Snapshot>;
   sessionsUpdatePrompt?(sessionId: string, base: number, promptId: string, x?: number, y?: number, label?: number): Promise<Snapshot>;
-  sessionsQa?(sessionId: string): Promise<{ schema_version: number; issues: Array<{ code: string; severity: string; message: string; bbox?: number[] }>; blocking: boolean }>;
+  sessionsQa?(sessionId: string): Promise<QaResult>;
+  sessionsRepairPreview?(sessionId: string, base: number, input: RepairInput): Promise<RepairPreview>;
+  sessionsRepairApply?(sessionId: string, base: number, previewId: string): Promise<Snapshot>;
+  sessionsCompareMasks?(sessionId: string, base: number, signal?: AbortSignal): Promise<MaskComparison>;
+  sessionsRevisionDraft?(sessionId: string, base: number, comparisonId?: string): Promise<Snapshot>;
   labelmePreview?(sessionId: string): Promise<Record<string, unknown>>;
   labelmeExport?(sessionId: string, outputGrantId: string, acknowledgeCleanup?: boolean, reviewPackage?: boolean): Promise<Record<string, unknown>>;
   labelmeImport?(sessionId: string, document: Record<string, unknown> | null, labelMapping?: Record<string, string>, decision?: "replace" | "cancel", preserveLabel?: boolean, selectedLabel?: string): Promise<Record<string, unknown>>;
@@ -279,10 +353,11 @@ function createHttpHost(baseUrl: string, secret: string, folders: HttpFolderAcce
       ? { output_grant_id: grantId || undefined }
       : { output_root: folders.outputPath || undefined };
   }
-  async function post<T>(path: string, body: Record<string, unknown>): Promise<T> {
+  async function post<T>(path: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
     return sidecarJson<T>(`${baseUrl}${path}`, {
       method: "POST",
       headers: headers(path),
+      signal,
       body: JSON.stringify({ protocol_version: PROTOCOL_VERSION, request_id: rid(), ...body }),
     });
   }
@@ -304,13 +379,43 @@ function createHttpHost(baseUrl: string, secret: string, folders: HttpFolderAcce
     }
     return { url: URL.createObjectURL(await res.blob()), revoke: true };
   }
+  // The managed proxy resolves dataset grants on datasets/open. Revalidate
+  // the opaque grant before reading a pair or forking a local draft.
+  let activeDatasetGrant: string | undefined;
+  async function revalidateDataset(signal?: AbortSignal) {
+    if ("outputGrant" in folders) {
+      if (!activeDatasetGrant) throw new Error("請重新選擇圖片資料夾。");
+      await post("/v1/datasets/open", {grant_id: activeDatasetGrant, base_revision: 0, validate_only: true}, signal);
+    }
+  }
   return {
     engineHealth: () => get("/v1/health"),
     engineRestart: () => post("/v1/engine/restart", {}),
     pickerOpenFolder: "pickFolder" in folders
       ? folders.pickFolder
       : async (kind) => ({ grant_id: `e2e-${kind}`, display_name: `e2e-${kind}` }),
-    datasetsOpen: (grantId) => post("/v1/datasets/open", { grant_id: grantId, base_revision: 0 }),
+    openAnnotationHandoff: (task) => {
+      const metadata = new TextEncoder().encode(JSON.stringify({
+        task_id: task.taskId, name: task.name, annotation: task.annotation,
+      }));
+      const prefix = new Uint8Array(4);
+      new DataView(prefix.buffer).setUint32(0, metadata.byteLength);
+      const path = "/v1/assets/annotation-handoff";
+      return sidecarJson<OpenedAnnotationHandoff>(`${baseUrl}${path}`, {
+        method: "POST",
+        headers: { ...headers(path), "Content-Type": "application/octet-stream" },
+        body: new Blob([prefix, metadata, task.image]),
+      });
+    },
+    annotationHandoffResult: (taskId, sessionId, revision, candidateId, acknowledgeCleanup) =>
+      post(`/v1/annotation-handoffs/${encodeURIComponent(taskId)}/result`, {
+        session_id: sessionId, base_revision: revision, candidate_id: candidateId, acknowledge_cleanup: acknowledgeCleanup,
+      }),
+    datasetsOpen: async (grantId) => {
+      const result = await post<Awaited<ReturnType<HostClient["datasetsOpen"]>>>("/v1/datasets/open", { grant_id: grantId, base_revision: 0 });
+      activeDatasetGrant = grantId;
+      return result;
+    },
     datasetsListItems: (datasetId, cursor) =>
       get(`/v1/datasets/${datasetId}/items${cursor == null ? "" : `?cursor=${encodeURIComponent(cursor)}`}`),
     datasetsWorkStatus: (datasetId) => get(`/v1/datasets/${datasetId}/work-status`),
@@ -368,6 +473,18 @@ function createHttpHost(baseUrl: string, secret: string, folders: HttpFolderAcce
         ...(x === undefined || y === undefined ? {} : { x, y }),
         ...(label === undefined ? {} : { label }),
       }),
+    sessionsRepairPreview: (sessionId, base, input) =>
+      post(`/v1/sessions/${sessionId}/repair-preview`, { ...input, base_revision: base }),
+    sessionsRepairApply: (sessionId, base, previewId) =>
+      post(`/v1/sessions/${sessionId}/repair-apply`, { base_revision: base, preview_id: previewId }),
+    sessionsCompareMasks: async (sessionId, base, signal) => {
+      await revalidateDataset(signal);
+      return post(`/v1/sessions/${sessionId}/compare-masks`, {base_revision: base, grant_id: activeDatasetGrant}, signal);
+    },
+    sessionsRevisionDraft: async (sessionId, base, comparisonId) => {
+      await revalidateDataset();
+      return post(`/v1/sessions/${sessionId}/revision-draft`, {base_revision: base, comparison_id: comparisonId, grant_id: activeDatasetGrant});
+    },
     sessionsQa: (sessionId) => post(`/v1/sessions/${sessionId}/qa`, {}),
     labelmePreview: (sessionId) => post("/v1/labelme/preview", { session_id: sessionId }),
     labelmeExport: (sessionId, _outputGrantId, acknowledgeCleanup = false, reviewPackage = false) => post("/v1/labelme/export", { session_id: sessionId, acknowledge_cleanup: acknowledgeCleanup, review_package: reviewPackage }),
@@ -422,16 +539,27 @@ export function createE2EHost(baseUrl: string, secret: string, datasetPath: stri
 }
 
 export function createTauriHost(): HostClient {
+  let outputGrant: string | undefined;
+  let datasetGrant: string | undefined;
   return {
     engineHealth: () => tauriInvoke("engine_health", {}),
     engineRestart: () => tauriInvoke("engine_restart", {}),
-    pickerOpenFolder: (kind) => tauriInvoke("picker_open_folder", { kind }),
-    datasetsOpen: (grantId) => tauriInvoke("datasets_open", { grant_id: grantId }),
+    pickerOpenFolder: async (kind) => {
+      const result = await tauriInvoke<Awaited<ReturnType<HostClient["pickerOpenFolder"]>>>("picker_open_folder", { kind });
+      if (kind === "output") outputGrant = result.grant_id;
+      return result;
+    },
+    datasetsOpen: async (grantId) => {
+      const result = await tauriInvoke<Awaited<ReturnType<HostClient["datasetsOpen"]>>>("datasets_open", { grant_id: grantId });
+      datasetGrant = grantId;
+      return result;
+    },
     datasetsListItems: (datasetId, cursor) =>
       tauriInvoke("datasets_list_items", { dataset_id: datasetId, cursor: cursor ?? null }),
-    datasetsWorkStatus: (datasetId) => tauriInvoke("datasets_work_status", { dataset_id: datasetId }),
+    datasetsWorkStatus: (datasetId) => tauriInvoke("datasets_work_status", { dataset_id: datasetId, output_grant_id: outputGrant }),
     sessionsCreate: (datasetId, itemId, prototypeMatch = false) =>
       tauriInvoke("sessions_create", {
+        output_grant_id: outputGrant,
         dataset_id: datasetId,
         item_id: itemId,
         prototype_match: prototypeMatch,
@@ -498,6 +626,21 @@ export function createTauriHost(): HostClient {
         y: y ?? null,
         label: label ?? null,
       }),
+    sessionsRepairPreview: (sessionId, base, input) =>
+      tauriInvoke("sessions_repair_preview", {session_id: sessionId, base_revision: base, ...input}),
+    sessionsRepairApply: (sessionId, base, previewId) =>
+      tauriInvoke("sessions_repair_apply", {session_id: sessionId, base_revision: base, preview_id: previewId}),
+    sessionsCompareMasks: async (sessionId, base, signal) => {
+      signal?.throwIfAborted();
+      const result = await tauriInvoke<MaskComparison>("sessions_compare_masks", {
+        session_id: sessionId, base_revision: base, grant_id: datasetGrant,
+      });
+      signal?.throwIfAborted();
+      return result;
+    },
+    sessionsRevisionDraft: (sessionId, base, comparisonId) =>
+      tauriInvoke("sessions_revision_draft", {session_id: sessionId, base_revision: base, comparison_id: comparisonId ?? null,
+        grant_id: datasetGrant, output_grant_id: outputGrant}),
     sessionsQa: (sessionId) => tauriInvoke("sessions_qa", { session_id: sessionId }),
     labelmePreview: (sessionId) => tauriInvoke("labelme_preview", { session_id: sessionId }),
     labelmeExport: (sessionId, outputGrantId, acknowledgeCleanup = false, reviewPackage = false) =>
@@ -645,6 +788,10 @@ export function createCimShellHost(baseUrl: string, secret: string): HostClient 
     sessionsRedo: (sessionId, base) => live().sessionsRedo!(sessionId, base),
     sessionsUpdatePrompt: (sessionId, base, promptId, x, y, label) =>
       live().sessionsUpdatePrompt!(sessionId, base, promptId, x, y, label),
+    sessionsRepairPreview: (sessionId, base, input) => live().sessionsRepairPreview!(sessionId, base, input),
+    sessionsRepairApply: (sessionId, base, id) => live().sessionsRepairApply!(sessionId, base, id),
+    sessionsCompareMasks: (sessionId, base, signal) => live().sessionsCompareMasks!(sessionId, base, signal),
+    sessionsRevisionDraft: (sessionId, base, id) => live().sessionsRevisionDraft!(sessionId, base, id),
     sessionsQa: (sessionId) => live().sessionsQa!(sessionId),
     labelmePreview: (sessionId) => live().labelmePreview!(sessionId),
     labelmeExport: (sessionId, outputGrantId, acknowledgeCleanup, reviewPackage) => live().labelmeExport!(sessionId, outputGrantId, acknowledgeCleanup, reviewPackage),

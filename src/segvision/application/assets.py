@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import secrets
+import threading
 import time
 from dataclasses import dataclass
 
@@ -30,6 +31,8 @@ class AssetStore:
     def __init__(self, ttl_s: float = 900.0) -> None:
         self._ttl = ttl_s
         self._items: dict[str, Asset] = {}
+        self._next_sweep = 0.0
+        self._lock = threading.Lock()
 
     def put(
         self,
@@ -39,6 +42,7 @@ class AssetStore:
         media_type: str,
         session_id: str,
         revision: int,
+        ttl_s: float | None = None,
     ) -> str:
         if kind not in {
             "source_image",
@@ -50,18 +54,31 @@ class AssetStore:
         }:
             raise ProtocolError("validation_failed", "unknown asset kind")
         token = secrets.token_urlsafe(32)
-        self._items[token] = Asset(
-            token, kind, media_type, body, session_id, revision, time.time() + self._ttl
-        )
+        now = time.time()
+        ttl = self._ttl if ttl_s is None else min(self._ttl, ttl_s)
+        with self._lock:
+            if now >= self._next_sweep:
+                expired = [key for key, item in self._items.items() if item.expires_at <= now]
+                for key in expired:
+                    del self._items[key]
+                self._next_sweep = now + min(30.0, ttl)
+            self._items[token] = Asset(
+                token, kind, media_type, body, session_id, revision, now + ttl
+            )
         return token
 
     def get(self, token: str) -> Asset:
         if any(part in token for part in _FORBIDDEN) or "\\" in token:
             raise ProtocolError("unauthorized", "asset token rejected")
-        asset = self._items.get(token)
-        if asset is None or asset.expires_at < time.time():
+        with self._lock:
+            asset = self._items.get(token)
+        if asset is None or asset.expires_at <= time.time():
             raise ProtocolError("not_found", "asset token expired or unknown")
         return asset
+
+    def discard(self, token: str) -> None:
+        with self._lock:
+            self._items.pop(token, None)
 
     def put_mask(
         self,
@@ -70,6 +87,7 @@ class AssetStore:
         session_id: str,
         revision: int,
         kind: str = "mask",
+        ttl_s: float | None = None,
     ) -> str:
         arr = np.asarray(mask)
         if arr.dtype == np.bool_:
@@ -81,6 +99,7 @@ class AssetStore:
         Image.fromarray(pixels, mode="L").save(buf, format="PNG")
         return self.put(
             kind=kind,
+            ttl_s=ttl_s,
             body=buf.getvalue(),
             media_type="image/png",
             session_id=session_id,

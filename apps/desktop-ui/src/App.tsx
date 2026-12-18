@@ -1,8 +1,16 @@
+import { QualityPanel, useQualityReview } from "./QualityReview";
+import { MaskComparisonPanel, type ExternalView } from "./MaskComparisonPanel";
+import { reviewIdentity } from "./store";
+import {matchesItem, nextItem, type Queue} from "./reviewNavigation";
+import {EditActions} from "./EditActionsDialog";
+import {isEdge, type Action} from "./editActions";
+import type {ViewSize} from "./coordinates";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnnotationCanvas } from "./canvas";
 import { EDIT_CROP_EDGES, type EditCropEdge, type Rect } from "./coordinates";
 import {
   resolveHost,
+  type AnnotationHandoffTask,
   type DatasetItemSummary,
   type DatasetWorkStatus,
   type HostClient,
@@ -21,6 +29,7 @@ import {
 import { DEFAULT_CLASS_ID, useViewStore } from "./store";
 import { uniqueWarnings, warningMessageZh } from "./warnings";
 import { installNativeAppClosePrompt, isNativeAppJobActive } from "./nativeAppClose";
+import { viewerPrompt, annotationHandoffTask, hasNativeAppParent, isNativeAppParent } from "./annotationHandoff";
 
 const itemStatusLabel: Record<NonNullable<DatasetItemSummary["status"]>, string> = {
   unstarted: "未開始",
@@ -55,8 +64,11 @@ export function operatorMessage(error: unknown): string {
       message = split[2] ?? raw;
     }
   }
+  if (/POINT_CONSTRAINT_CONFLICT/i.test(message)) {
+    return "同一像素已有相反的提示點，已保留上一個遮罩。請使用「管理點位」刪除或移動該點，或換個位置再點一次。";
+  }
   if (/POINT_CONSTRAINT_VIOLATION/i.test(message)) {
-    return "MobileSAM 沒有符合這個點，已保留上一個遮罩。請在目標內側換個位置再點一次，或使用畫筆修補。";
+    return "MobileSAM 無法同時滿足這次點選與既有提示點，已保留上一個遮罩。請使用「管理點位」檢查並刪除或移動附近的相反點，或換個位置再點一次，也可使用畫筆修補。";
   }
   if (/point is not inside the requested component/i.test(message)) {
     return "請點在粉紅遮罩的內側，再確認鎖定。";
@@ -107,6 +119,15 @@ export function editRegionToCrop(
   const x1 = Math.max(0, Math.min(cx1 - cx0, Math.round(rect[2] - cx0)));
   const y1 = Math.max(0, Math.min(cy1 - cy0, Math.round(rect[3] - cy0)));
   return x1 > x0 && y1 > y0 ? [x0, y0, x1, y1] : null;
+}
+
+function isFinalized(snapshot: Snapshot | null) {
+  return snapshot?.workflow_state === "ACCEPTED" || snapshot?.workflow_state === "NEEDS_REVIEW";
+}
+
+function canStepHistory(snapshot: Snapshot | null, direction: "can_undo" | "can_redo") {
+  return Boolean(snapshot?.history?.[direction] && !isFinalized(snapshot) &&
+    !isNativeAppJobActive(snapshot.job?.status));
 }
 
 function selectedWarnings(snapshot: Snapshot | null) {
@@ -273,10 +294,29 @@ function Workspace({ client }: { client: HostClient }) {
   // Frozen regions are intentionally kept in a small, explicit picker (a
   // "Dropbox") so unlocking never silently targets the last region.
   const [selectedFrozenRegionId, setSelectedFrozenRegionId] = useState<string | null>(null);
-  const [qaResult, setQaResult] = useState<Snapshot["qa"] | null>(null);
+  const identity=useViewStore(reviewIdentity);
+  const labelSequence=useRef(0);
+  const [panel,setPanel]=useState<"candidates"|"edit"|"check">("candidates");
+  const [reference,setReference]=useState<string|null>(null);
+  const [focusRect,setFocusRect]=useState<Rect|null>(null);
+  const [external,setExternal]=useState<ExternalView|null>(null);
+  const comparison=external?.key===identity?external:null;
+  const [forking,setForking]=useState(false);
+  const forkingRef=useRef(false);
+  const inspectorBody=useRef<HTMLDivElement>(null);
+  function jump(to:typeof panel) {
+    setPanel(to);setInspectorCollapsed(false);
+    const body=inspectorBody.current;
+    const target=body?.querySelector<HTMLElement>('[data-panel="'+to+'"]');
+    if(body && target) {
+      body.scrollTop+=target.getBoundingClientRect().top-body.getBoundingClientRect().top-10;
+      target.focus({preventScroll:true});
+    }
+  }
   const [labelChoice, setLabelChoice] = useState<{ sessionId: string; document: Record<string, unknown> | null; choices: string[] } | null>(null);
   const [labelmePreview, setLabelmePreview] = useState<Record<string, unknown> | null>(null);
   const [labelmeCleanupAcknowledged, setLabelmeCleanupAcknowledged] = useState(false);
+  const [labelmePreviewCandidate, setLabelmePreviewCandidate] = useState<string | null>(null);
   const [labelmeReplaceDraft, setLabelmeReplaceDraft] = useState(false);
   const [cutoutSessionId, setCutoutSessionId] = useState<string | null>(null);
   const [promptMove, setPromptMove] = useState<{ sessionId: string; pointId: string } | null>(null);
@@ -294,6 +334,8 @@ function Workspace({ client }: { client: HostClient }) {
   const navigationEpoch = useRef(0);
   const datasetEpoch = useRef(0);
   const pageCursor = useRef<string | null>(null);
+  const statusByItem = useRef(new Map<string, DatasetItemSummary["status"]>());
+  const statusSequence = useRef(0);
   const pageRequest = useRef<Promise<DatasetItemSummary[]> | null>(null);
   const advancingItemRef = useRef(false);
   const mutationQueue = useRef<Promise<void>>(Promise.resolve());
@@ -301,6 +343,12 @@ function Workspace({ client }: { client: HostClient }) {
   const savingMaskRef = useRef(false);
   const resolvingNavigationRef = useRef(false);
   const nativeAppCloseStatus = useRef({ busy: true, draftDirty: true });
+  const annotationHandoff = useRef<{ taskId: string; sessionId: string; originalCandidate: string | null; samStarted: boolean; viewer: boolean; prompt: number[] | null; restore(): void } | null>(null);
+  const [activeAnnotation, setActiveAnnotation] = useState(false);
+  const returnTimer = useRef<number | null>(null);
+  const returningAnnotation = useRef(false);
+  const [returningMask, setReturningMask] = useState(false);
+  const annotationMessages = useRef<(event: MessageEvent) => void>(() => undefined);
   const selectedCandidate = snapshot?.candidates.find(
     (candidate) => candidate.candidate_id === snapshot.selected_candidate_id,
   );
@@ -309,14 +357,34 @@ function Workspace({ client }: { client: HostClient }) {
     (point, index) => (point.point_id ?? `prompt-${index}`) === selectedPromptId,
   );
   const frozenRegions = snapshot?.frozen_regions ?? [];
-  const filteredItems = useMemo(() => {
-    const query = itemSearch.trim().toLowerCase();
-    return items.filter((item) => {
-      const matchesStatus = statusFilter === "all" || (item.status ?? "unstarted") === statusFilter;
-      const matchesSearch = !query || `${item.display_name} ${item.image_id}`.toLowerCase().includes(query);
-      return matchesStatus && matchesSearch;
-    });
-  }, [items, itemSearch, statusFilter]);
+  const filterEpoch = useRef(0);
+  const [reviewReason,setReviewReason] = useState("");
+  const [endNotice,setEndNotice] = useState("");
+  const [imageSize,setImageSize] = useState<ViewSize|null>(null);
+  const [actionsOpen,setActionsOpen] = useState(false);
+  const [expandReview, setExpandReview] = useState<string | null>(null);
+  const expandDialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    if (!expandReview) return;
+    const dialog = expandDialog.current;
+    if (!dialog || expandReview !== identity) {
+      setExpandReview(null);
+      return;
+    }
+    const trigger = document.activeElement;
+    if (dialog.showModal) dialog.showModal();
+    else dialog.open = true;
+    dialog.querySelector("button")?.focus();
+    return () => {
+      dialog.close?.();
+      if (trigger instanceof HTMLElement) trigger.focus({ preventScroll: true });
+    };
+  }, [expandReview, identity]);
+  const [editRegion,setEditRegion] = useState<Rect|null>(null);
+  const extensionRef = useRef<((edge:EditCropEdge,coordinate:number)=>Promise<void>)|null>(null);
+  useEffect(()=>{ setReviewReason(""); setActionsOpen(false); setEndNotice(""); },[snapshot?.protocol_session_id]);
+  const filteredItems = useMemo(() => items.filter(item=>matchesItem(item,itemSearch,statusFilter)),
+    [items, itemSearch, statusFilter]);
   const progress = useMemo(() => {
     if (datasetWorkCounts) {
       return {
@@ -354,17 +422,81 @@ function Workspace({ client }: { client: HostClient }) {
     [setUiError],
   );
   const imageUrl = useAssetUrl(client, snapshot?.assets.source_image, showAssetError);
-  const reopenedMask = snapshot?.workflow_state === "IMAGE_OPEN" && snapshot.assets.mask
+  const reopenedMask = snapshot?.workflow_state === "IMAGE_OPEN"
     ? snapshot.persist?.kind
     : null;
   const reopenedMaskStatus = reopenedMask === "accepted"
     ? "已載入儲存的遮罩。可檢查結果，或重新框選標註。"
     : reopenedMask === "needs_review"
-      ? "已載入待複核的遮罩。可檢查結果，或重新框選標註。"
+      ? snapshot?.assets.mask ? "已載入待複核的遮罩。可檢查結果，或重新框選標註。" : "這筆待複核記錄沒有遮罩。"
       : null;
   const viewerMaskToken = snapshot?.assets.mask ??
-    (snapshot?.workflow_state === "IMAGE_OPEN" ? currentItem?.gold_mask_token ?? null : null);
-  const cutoutPreviewOpen = Boolean(viewerMaskToken && snapshot?.protocol_session_id === cutoutSessionId);
+    (snapshot?.workflow_state === "IMAGE_OPEN" && !reopenedMask ? currentItem?.gold_mask_token ?? null : null);
+  const cutoutPreviewOpen = Boolean((viewerMaskToken || comparison) && snapshot?.protocol_session_id === cutoutSessionId);
+  function focusIssue(rect:Rect|null){
+    setFocusRect(rect);
+    if(rect)frameRoi(rect);
+    else if(imageSize)useViewStore.getState().fitImage(imageSize.width,imageSize.height);
+  }
+  const qa=useQualityReview(client,panel==="check" && !inspectorCollapsed,reference,editRegion,focusIssue,withSnap,operatorMessage);
+  const blockers = qa.result?.issues.filter((issue) => issue.severity === "blocking") ?? [];
+  const cleanupRequired = Number(labelmePreview?.area_delta_fraction ?? 0) > 0.02;
+  const labelmeBlocked = (cleanupRequired && !labelmeCleanupAcknowledged) ||
+    Boolean(qa.result?.blocking && (!blockers.length || !labelmeCleanupAcknowledged ||
+      blockers.some((issue) => issue.code !== "LABELME_AREA_DELTA")));
+  const externalUrl=useAssetUrl(client,comparison?.mask,showAssetError);
+  const differenceUrl=useAssetUrl(client,comparison?.diff ?? qa.change?.preview?.difference_preview,showAssetError);
+  const cleanupAssets=labelmePreview?.assets as Record<string,string>|undefined;
+  const original=useAssetUrl(client,cleanupAssets?.original_preview,showAssetError);
+  const cleaned=useAssetUrl(client,cleanupAssets?.polygon_preview,showAssetError);
+  const deltaUrl=useAssetUrl(client,cleanupAssets?.difference_preview,showAssetError);
+  useEffect(()=>{
+    ++labelSequence.current;
+    setLabelmePreview(null);setLabelmeCleanupAcknowledged(false);setLabelmePreviewCandidate(null);
+    setLabelmeReplaceDraft(false);setReference(null);setFocusRect(null);setExternal(null);setActionsOpen(false);
+    setConfirmedWarnings(null);
+  },[identity]);
+  useEffect(()=>{setCutoutSessionId(null);},[snapshot?.protocol_session_id]);
+  function closeCutout(){
+    setCutoutSessionId(null);setFocusRect(null);setReference(null);setExternal(null);qa.cancel();
+  }
+  function openExternal(view:ExternalView){
+    setExternal(view);setReference(null);setFocusRect(view.box);setCutoutSessionId(snapshot?.protocol_session_id??null);
+  }
+  async function forkDraft(comparisonId?:string){
+    if(forkingRef.current || !client.sessionsRevisionDraft || !snapshot || activeAnnotation || !historyReady)return;
+    forkingRef.current=true;setForking(true);
+    try{
+      await withSnap(async current=>{
+        if(identity!==reviewIdentity(useViewStore.getState()) || current.draft?.dirty || current.draft?.resumable || current.selected_candidate_id)return current;
+        const draft=await client.sessionsRevisionDraft!(current.protocol_session_id,current.revision,comparisonId);
+        if(draft.protocol_session_id===current.protocol_session_id && draft.controls.local_edit){
+          setTool("brush");setRoiNote("已建立修訂草稿，可用畫筆和擦除手修。請選擇其他輸出資料夾另存。");
+        }
+        return draft;
+      });
+    }finally{forkingRef.current=false;setForking(false);}
+  }
+  function actionReason(id:Action) {
+    if(!historyReady || !snapshot)return "請等待影像就緒。";
+    if(isEdge(id) && (!snapshot.controls.extend_edit_edge || !client.sessionsExtendEditEdge || !extensionRef.current))return "請先選取可延伸的遮罩。";
+    if(id==="lock" && !snapshot.controls.lock_region)return "請先選取可鎖定的遮罩。";
+    if((id==="remove_fragment" || id==="fill_hole") && qa.current && (qa.current.action!==id || !qa.canRepair))return "目前問題不支援這項修補。";
+    if(!isEdge(id) && id!=="lock" && !qa.supported)return "主機不支援品質檢查。";
+  }
+  function runAction(id:Action,coordinate?:number){
+    if(actionReason(id))return;
+    setActionsOpen(false);
+    if(isEdge(id)){
+      if(coordinate!==undefined)void extensionRef.current?.(id,coordinate);
+    }else if(id==="lock")setTool("lock-region");
+    else{
+      jump("check");
+      if(!qa.current)return;
+      if(id==="focus")qa.select(qa.current);
+      else if(qa.current.action===id)void qa.preview();
+    }
+  }
   const cutoutCandidateNumber = selectedCandidate && snapshot ? snapshot.candidates.indexOf(selectedCandidate) + 1 : null;
   const maskUrl = useAssetUrl(client, viewerMaskToken, showAssetError);
   const lockedForegroundUrl = useAssetUrl(
@@ -433,7 +565,7 @@ function Workspace({ client }: { client: HostClient }) {
 
   function withSnap(work: (current: Snapshot) => Promise<Snapshot>, restoreCheckpoint = false) {
     const requested = useViewStore.getState().snapshot;
-    if (engine !== "ready" || !requested || folderActionRef.current === "dataset" || resolvingNavigationRef.current) return Promise.resolve();
+    if (engine !== "ready" || !requested || folderActionRef.current === "dataset" || resolvingNavigationRef.current || returningAnnotation.current) return Promise.resolve();
     const epoch = navigationEpoch.current;
     const sessionId = requested.protocol_session_id;
     const run = async () => {
@@ -458,7 +590,7 @@ function Workspace({ client }: { client: HostClient }) {
         }
         applySnapshot(snap);
         if (snap.prototype?.note) setRoiNote(snap.prototype.note);
-        setUiError(snap.last_error ?? null);
+        setUiError(snap.last_error ? operatorMessage(snap.last_error) : null);
       } catch (error) {
         if (epoch === navigationEpoch.current) setUiError(operatorMessage(error));
       }
@@ -468,29 +600,16 @@ function Workspace({ client }: { client: HostClient }) {
     return queued;
   }
 
-  function undoCurrent() {
-    return withSnap((current) => client.sessionsUndo(current.protocol_session_id, current.revision), true);
-  }
-
-  async function returnToSam() {
-    // A manual session can contain several completed strokes.  Undo until
-    // the authoritative SAM candidate is restored, but stop if the host did
-    // not change the snapshot (for example, an empty undo history).
-    for (let attempt = 0; attempt < 32; attempt += 1) {
-      const before = useViewStore.getState().snapshot;
-      if (!before) return;
-      const selected = before.candidates.find(
-        (candidate) => candidate.candidate_id === before.selected_candidate_id,
-      );
-      if (selected && selected.source !== "manual_edit" && selected.source !== "manual_empty") {
-        setTool("point");
-        return;
-      }
-      const beforeId = before.selected_candidate_id;
-      await undoCurrent();
-      const after = useViewStore.getState().snapshot;
-      if (!after || after.selected_candidate_id === beforeId) return;
-    }
+  function stepHistory(direction: "can_undo" | "can_redo") {
+    if (savingMaskRef.current || !canStepHistory(useViewStore.getState().snapshot, direction)) return;
+    void withSnap((current) => {
+      // Earlier queued edits can exhaust the history before this request runs.
+      if (!canStepHistory(current, direction)) return Promise.resolve(current);
+      const { protocol_session_id: id, revision } = current;
+      return direction === "can_undo"
+        ? client.sessionsUndo(id, revision)
+        : client.sessionsRedo?.(id, revision) ?? Promise.resolve(current);
+    }, true);
   }
 
   async function loadNextDatasetPage(): Promise<DatasetItemSummary[]> {
@@ -511,7 +630,9 @@ function Workspace({ client }: { client: HostClient }) {
         if (page.next_cursor === cursor) throw new Error("dataset cursor did not advance");
         pageCursor.current = page.next_cursor;
         setNextCursor(page.next_cursor);
-        latest.appendDatasetItems(page.items);
+        latest.appendDatasetItems(page.items.map(item=>({
+          ...item, status:statusByItem.current.get(item.item_id) ?? item.status,
+        })));
         return page.items;
       } catch (error) {
         if (requestEpoch === datasetEpoch.current) setDatasetPageError(operatorMessage(error));
@@ -528,7 +649,10 @@ function Workspace({ client }: { client: HostClient }) {
 
   async function loadAllDatasetPages(): Promise<void> {
     const requestEpoch = datasetEpoch.current;
+    const seen = new Set<string>();
     while (pageCursor.current && requestEpoch === datasetEpoch.current) {
+      if (seen.has(pageCursor.current)) { setDatasetPageError("資料游標重複，請重新載入資料夾。"); return; }
+      seen.add(pageCursor.current);
       const cursorBefore = pageCursor.current;
       await loadNextDatasetPage();
       if (pageCursor.current === cursorBefore) return;
@@ -540,10 +664,13 @@ function Workspace({ client }: { client: HostClient }) {
     requestEpoch = datasetEpoch.current,
   ): Promise<void> {
     if (!datasetId || !client.datasetsWorkStatus) return;
+    const sequence=++statusSequence.current;
     try {
       const status = await client.datasetsWorkStatus(datasetId);
       const latest = useViewStore.getState();
       if (requestEpoch !== datasetEpoch.current || latest.datasetId !== datasetId) return;
+      if(sequence!==statusSequence.current || status.dataset_id!==datasetId)return;
+      statusByItem.current=new Map(status.items.map(item=>[item.item_id,item.status]));
       latest.refreshDatasetItemStatuses(status.items);
       setDatasetWorkCounts(status.counts);
       setDatasetPageError(null);
@@ -558,7 +685,7 @@ function Workspace({ client }: { client: HostClient }) {
   }
 
   function openDataset() {
-    if (folderActionRef.current || savingMaskRef.current || resolvingNavigationRef.current) return;
+    if (folderActionRef.current || savingMaskRef.current || resolvingNavigationRef.current || annotationHandoff.current) return;
     const current = useViewStore.getState().snapshot;
     if (isNativeAppJobActive(current?.job?.status)) return;
     if (current?.draft?.dirty) {
@@ -594,6 +721,244 @@ function Workspace({ client }: { client: HostClient }) {
     }
   }
 
+  function runSamBox(roi: number[]) {
+    const current = useViewStore.getState().snapshot;
+    if (!current?.controls.roi) return;
+    if (labelChoice?.sessionId === current.protocol_session_id) {
+      setUiError("請先選擇要編輯的標註類別，再使用 SAM 框選。");
+      return;
+    }
+    const classId = current.class_id || useViewStore.getState().items.find(
+      (item) => item.item_id === useViewStore.getState().currentItemId,
+    )?.class_id || DEFAULT_CLASS_ID;
+    setComputePhase("locking-sam");
+    void withSnap((current) =>
+      client.sessionsLockRoi(
+        current.protocol_session_id,
+        current.revision,
+        classId,
+        roi,
+        useViewStore.getState().outputGrantId,
+      ),
+    )
+      .then(() => {
+        const latest = useViewStore.getState();
+        const locked = latest.snapshot;
+        if (!locked || locked.protocol_session_id !== current.protocol_session_id || locked.revision <= current.revision) return;
+        if (latest.viewIntent !== "free") frameLockedRoi(locked.user_roi_full);
+        if (annotationHandoff.current && locked.controls.refine) {
+          annotationHandoff.current.samStarted = true;
+          setTool("point");
+        }
+        setRoiNote(null);
+        if (
+          locked &&
+          (locked.candidates?.length ?? 0) === 0 &&
+          locked.workflow_state !== "MANUAL_EMPTY" &&
+          locked.job?.status !== "failed"
+        ) {
+          return withSnap((current) =>
+            client.sessionsPropose(current.protocol_session_id, current.revision),
+          );
+        }
+        return undefined;
+      })
+      .finally(() => setComputePhase("idle"));
+  }
+
+  const fromViewer = annotationHandoff.current?.viewer === true;
+  const returnTarget = fromViewer ? "CV Image Viewer" : "Annotation";
+  useEffect(() => {
+    const task = annotationHandoff.current;
+    if (!task?.prompt || !activeAnnotation || engine !== "ready" || folderAction || labelChoice ||
+        snapshot?.protocol_session_id !== task.sessionId || !snapshot.controls.roi ||
+        isNativeAppJobActive(snapshot.job?.status)) return;
+    const roi = task.prompt;
+    task.prompt = null;
+    // Never re-prompt after edits, job polling, re-renders or an engine restart.
+    if (snapshot.selected_candidate_id === task.originalCandidate) runSamBox(roi);
+  }, [activeAnnotation, engine, folderAction, labelChoice, snapshot]);
+
+  async function openFromAnnotation(task: AnnotationHandoffTask) {
+    const reply = (ok: boolean, error?: string) => window.parent.postMessage({
+      type: "NATIVEAPP_SEGMENTATION_TASK_READY", taskId: task.taskId, ok, ...(error ? { error } : {}),
+    }, "*");
+    if (
+      !client.openAnnotationHandoff || annotationHandoff.current || nativeAppCloseStatus.current.busy
+      || nativeAppCloseStatus.current.draftDirty || !beginFolderAction("dataset")
+    ) {
+      reply(false, "請先保存目前的 Segmentation 工作，再重新送出影像。");
+      return;
+    }
+    try {
+      await mutationQueue.current;
+      const previous = useViewStore.getState();
+      if (previous.snapshot?.draft?.dirty || isNativeAppJobActive(previous.snapshot?.job?.status)) {
+        throw new Error("請先保存目前的 Segmentation 工作，再重新送出影像。");
+      }
+      const opened = await client.openAnnotationHandoff(task);
+      const restore = () => {
+        ++navigationEpoch.current;
+        ++datasetEpoch.current;
+        pageRequest.current = null;
+        pageCursor.current = nextCursor;
+        setNextCursor(nextCursor);
+        setDatasetDisplayName(datasetDisplayName);
+        setDatasetWorkCounts(datasetWorkCounts);
+        setDatasetPageError(datasetPageError);
+        setItemSearch(itemSearch);
+        setStatusFilter(statusFilter);
+        setRoiNote(roiNote);
+        setLabelChoice(null);
+        setLabelmePreview(labelmePreview);
+        setLabelmeCleanupAcknowledged(labelmeCleanupAcknowledged);
+        setLabelmePreviewCandidate(labelmePreviewCandidate);
+        useViewStore.setState({
+          snapshot: previous.snapshot, grantId: previous.grantId, datasetId: previous.datasetId,
+          datasetItemCount: previous.datasetItemCount, items: previous.items, currentItemId: previous.currentItemId,
+          selectedPromptId: previous.selectedPromptId, engine: previous.engine, viewport: previous.viewport,
+          viewIntent: previous.viewIntent, tool: previous.tool,
+        });
+      };
+      annotationHandoff.current = {
+        taskId: task.taskId, sessionId: opened.snapshot.protocol_session_id,
+        originalCandidate: opened.snapshot.selected_candidate_id ?? null, samStarted: false, restore,
+        viewer: task.originApp === "cv-image-viewer", prompt: viewerPrompt(task),
+      };
+      ++navigationEpoch.current;
+      ++datasetEpoch.current;
+      pageRequest.current = null;
+      pageCursor.current = null;
+      setNextCursor(null);
+      setDataset(null, opened.dataset_id, [opened.item], 1);
+      beginItem(opened.item.item_id);
+      applySnapshot(opened.snapshot);
+      setDatasetDisplayName(annotationHandoff.current.viewer ? "CV Image Viewer" : "Annotation 交接");
+      setDatasetWorkCounts(null);
+      setDatasetPageError(null);
+      setLoadingItems(false);
+      setItemSearch("");
+      setStatusFilter("all");
+      setRoiNote(null);
+      setSaveNote(null);
+      setLabelmePreview(null);
+      setLabelmeCleanupAcknowledged(false);
+      setLabelmePreviewCandidate(null);
+      setLabelChoice(opened.choose_label.length ? {
+        sessionId: opened.snapshot.protocol_session_id, document: null, choices: opened.choose_label,
+      } : null);
+      setTool("roi");
+      setActiveAnnotation(true);
+      reply(true);
+    } catch (error) {
+      const message = operatorMessage(error);
+      setUiError(message);
+      reply(false, message);
+    } finally {
+      finishFolderAction();
+    }
+  }
+
+  function clearReturnWait() {
+    if (returnTimer.current !== null) window.clearTimeout(returnTimer.current);
+    returnTimer.current = null;
+    returningAnnotation.current = false;
+    setReturningMask(false);
+  }
+
+  async function finishAnnotationHandoff(cancelled: boolean) {
+    const task = annotationHandoff.current;
+    const current = useViewStore.getState().snapshot;
+    if (!task || current?.protocol_session_id !== task.sessionId) return;
+    try {
+      await client.sessionsClose(current.protocol_session_id, current.revision);
+      if (cancelled) window.parent.postMessage({ type: "NATIVEAPP_SEGMENTATION_CANCEL", taskId: task.taskId }, "*");
+      annotationHandoff.current = null;
+      task.restore();
+      setActiveAnnotation(false);
+      setSaveNote(cancelled ? "已取消交接。" : "已將遮罩帶回 " + returnTarget + "。");
+    } catch (error) {
+      setUiError(operatorMessage(error));
+    } finally {
+      clearReturnWait();
+    }
+  }
+
+  async function returnToAnnotation() {
+    const task = annotationHandoff.current;
+    if (!task || !client.annotationHandoffResult || returningAnnotation.current) return;
+    returningAnnotation.current = true;
+    setReturningMask(true);
+    setUiError(null);
+    try {
+      await mutationQueue.current;
+      const current = useViewStore.getState().snapshot;
+      if (current?.protocol_session_id !== task.sessionId || !current.assets.mask || !current.selected_candidate_id) {
+        throw new Error("請先編修影像遮罩。");
+      }
+      const result = await client.annotationHandoffResult(task.taskId, task.sessionId, current.revision, current.selected_candidate_id,
+        labelmeCleanupAcknowledged && labelmePreviewCandidate === current.selected_candidate_id);
+      returnTimer.current = window.setTimeout(() => {
+        clearReturnWait();
+        setUiError("等候 " + returnTarget + " 回覆逾時。遮罩保留在目前畫面，可以重試。");
+      }, 15000);
+      window.parent.postMessage({ type: "NATIVEAPP_SEGMENTATION_RETURN", taskId: task.taskId, ...result }, "*");
+    } catch (error) {
+      const message = operatorMessage(error);
+      if (message.includes("清理")) {
+        setShowAdvanced(true);
+        previewLabelMe();
+      }
+      setUiError(message);
+      clearReturnWait();
+    }
+  }
+
+  function cancelAnnotationHandoff() {
+    const task = annotationHandoff.current;
+    const current = useViewStore.getState().snapshot;
+    if (!task || returningAnnotation.current || !current || isNativeAppJobActive(current.job.status)) return;
+    if ((current.selected_candidate_id ?? null) !== task.originalCandidate && !window.confirm("取消會捨棄這次編修的交接遮罩。要取消嗎？")) return;
+    returningAnnotation.current = true;
+    setReturningMask(true);
+    void finishAnnotationHandoff(true);
+  }
+
+  useEffect(() => {
+    annotationMessages.current = (event) => {
+      if (!isNativeAppParent(event) || !event.data || typeof event.data !== "object") return;
+      if (event.data.type === "NATIVEAPP_SEGMENTATION_TASK") {
+        const task = annotationHandoffTask(event.data);
+        if (task) void openFromAnnotation(task);
+        else if (typeof event.data.taskId === "string") window.parent.postMessage({
+          type: "NATIVEAPP_SEGMENTATION_TASK_READY", taskId: event.data.taskId, ok: false, error: "無法讀取交接影像。",
+        }, "*");
+      } else if (
+        event.data.type === "NATIVEAPP_SEGMENTATION_RETURN_RESULT"
+        && returningAnnotation.current && returnTimer.current !== null && event.data.taskId === annotationHandoff.current?.taskId
+      ) {
+        window.clearTimeout(returnTimer.current);
+        returnTimer.current = null;
+        if (event.data.ok === true) void finishAnnotationHandoff(false);
+        else {
+          clearReturnWait();
+          setUiError(typeof event.data.error === "string" ? event.data.error : returnTarget + " 尚未接收遮罩，可以重試。");
+        }
+      }
+    };
+  });
+
+  useEffect(() => {
+    if (!client.openAnnotationHandoff || !hasNativeAppParent()) return;
+    const listen = (event: MessageEvent) => annotationMessages.current(event);
+    window.addEventListener("message", listen);
+    window.parent.postMessage({ type: "NATIVEAPP_SEGMENTATION_READY" }, "*");
+    return () => {
+      window.removeEventListener("message", listen);
+      if (returnTimer.current !== null) window.clearTimeout(returnTimer.current);
+    };
+  }, [client]);
+
   async function selectDataset(discardCurrent: boolean) {
     if (!beginFolderAction("dataset")) return;
     try {
@@ -612,8 +977,10 @@ function Workspace({ client }: { client: HostClient }) {
       setNextCursor(listed.next_cursor);
       setLoadingItems(false);
       setDatasetPageError(null);
+      statusByItem.current.clear();
       setDataset(grant.grant_id, opened.dataset_id, listed.items, opened.item_count);
       setDatasetDisplayName(grant.display_name);
+      setDatasetWorkCounts(null);
       setItemSearch("");
       setStatusFilter("all");
       setSaveNote(null);
@@ -629,10 +996,13 @@ function Workspace({ client }: { client: HostClient }) {
   }
 
   async function chooseOutputFolder(): Promise<boolean> {
-    if (!beginFolderAction("output")) return false;
+    if (annotationHandoff.current || !beginFolderAction("output")) return false;
     try {
       const grant = await client.pickerOpenFolder("output");
+      ++filterEpoch.current;
+      statusByItem.current.clear();
       setOutputGrant(grant.grant_id, grant.display_name);
+      setDatasetWorkCounts(null);
       const before = useViewStore.getState();
       await refreshDatasetWorkStatus(before.datasetId);
       const current = useViewStore.getState();
@@ -671,6 +1041,7 @@ function Workspace({ client }: { client: HostClient }) {
     carriedRoi?: { roi: number[]; classId: string },
     bypassDirtyGuard = false,
   ) {
+    if (annotationHandoff.current) return;
     const ds = useViewStore.getState().datasetId;
     if (!ds || (!bypassDirtyGuard && (folderActionRef.current || savingMaskRef.current || resolvingNavigationRef.current))) return;
     const current = useViewStore.getState().snapshot;
@@ -690,7 +1061,9 @@ function Workspace({ client }: { client: HostClient }) {
         if (epoch !== navigationEpoch.current) return;
       }
       const listedAsDraft = useViewStore.getState().items.find((item) => item.item_id === itemId)?.status === "draft";
-      const useDino = useViewStore.getState().dinoPrototype && !listedAsDraft;
+      const listedStatus = useViewStore.getState().items.find(item=>item.item_id===itemId)?.status;
+      const useDino = useViewStore.getState().dinoPrototype && !listedAsDraft &&
+        listedStatus !== "needs-review" && listedStatus !== "accepted";
       if (useDino) setComputePhase("matching-dino");
       let snap = await client.sessionsCreate(ds, itemId, useDino);
       if (epoch !== navigationEpoch.current) return;
@@ -714,7 +1087,7 @@ function Workspace({ client }: { client: HostClient }) {
         }
       }
       applySnapshot(snap);
-      setUiError(snap.last_error ?? null);
+      setUiError(snap.last_error ? operatorMessage(snap.last_error) : null);
       if (snap.prototype?.note) setRoiNote(snap.prototype.note);
       if (snap.prototype?.matched && snap.user_roi_full) {
         frameLockedRoi(snap.user_roi_full);
@@ -723,7 +1096,7 @@ function Workspace({ client }: { client: HostClient }) {
       }
       setComputePhase("idle");
       if (snap.draft?.resumable && snap.draft.state === "saved") return;
-      if (useDino || !carriedRoi) return;
+      if (useDino || !carriedRoi || snap.persist?.kind) return;
       const outputGrant = useViewStore.getState().outputGrantId;
       try {
         setComputePhase("locking-sam");
@@ -739,7 +1112,7 @@ function Workspace({ client }: { client: HostClient }) {
         applySnapshot(locked);
         frameLockedRoi(locked.user_roi_full);
         setRoiNote("已沿用上一張的框。");
-        setUiError(locked.last_error ?? null);
+        setUiError(locked.last_error ? operatorMessage(locked.last_error) : null);
       } catch (error) {
         if (epoch === navigationEpoch.current) {
           setRoiNote(null);
@@ -753,47 +1126,42 @@ function Workspace({ client }: { client: HostClient }) {
     }
   }
 
-  function carriedRoiFrom(snapshot: Snapshot | null): { roi: number[]; classId: string } | undefined {
-    if (!snapshot) return undefined;
-    const roi = snapshot.user_roi_full;
-    if (!roi || roi.length !== 4 || roi.some((value) => !Number.isInteger(value))) return undefined;
-    const order = filteredItems.length > 0 ? filteredItems : items;
-    const nextIndex = order.findIndex((item) => item.item_id === currentItemId) + 1;
-    const nextItem = order.slice(nextIndex).find((item) => item.status !== "accepted" && item.status !== "needs-review");
-    const classId = snapshot.class_id || nextItem?.class_id || currentItem?.class_id || DEFAULT_CLASS_ID;
-    return { roi: [...roi], classId };
-  }
-
-  async function openNextItem() {
-    if (advancingItemRef.current) return;
+  async function openNextItem(queue:Queue = "unfinished") {
+    if (advancingItemRef.current || annotationHandoff.current || dirtyNavigation || folderActionRef.current) return;
     advancingItemRef.current = true;
     const epoch = navigationEpoch.current;
+    const filter = filterEpoch.current;
+    const seen = new Set<string>();
+    setEndNotice("");
     setAdvancingItem(true);
     try {
-      while (true) {
+      while (epoch === navigationEpoch.current && filter === filterEpoch.current) {
+        // A just-finished stroke may still be queued. Only its reply tells us
+        // whether the dirty-draft prompt is needed or which ROI can be reused.
+        const pending = mutationQueue.current;
+        await pending;
+        if (pending !== mutationQueue.current) continue;
+        if (epoch !== navigationEpoch.current || filter !== filterEpoch.current) return;
         const state = useViewStore.getState();
-        const query = itemSearch.trim().toLowerCase();
-        const matchingItems = state.items.filter((item) => {
-          const matchesStatus = statusFilter === "all" || (item.status ?? "unstarted") === statusFilter;
-          const matchesSearch = !query || `${item.display_name} ${item.image_id}`.toLowerCase().includes(query);
-          return matchesStatus && matchesSearch;
-        });
-        const order = matchingItems.length > 0 ? matchingItems : state.items;
-        const currentIndex = order.findIndex((item) => item.item_id === currentItemId);
-        const next = order
-          .slice(currentIndex + 1)
-          .find((item) => item.status !== "accepted" && item.status !== "needs-review");
+        const next = nextItem(state.items,state.currentItemId,itemSearch,statusFilter,queue);
         if (next) {
-          const carried =
-            state.dinoPrototype || !state.reuseLastRoi ? undefined : carriedRoiFrom(state.snapshot);
+          const roi = state.snapshot?.user_roi_full;
+          const carried = queue === "unfinished" && !state.dinoPrototype && state.reuseLastRoi &&
+            roi?.length === 4 && roi.every(Number.isInteger)
+              ? {roi:[...roi],classId:state.snapshot?.class_id || next.class_id || currentItem?.class_id || DEFAULT_CLASS_ID}
+              : undefined;
           await openItem(next.item_id, carried);
           return;
         }
-        if (!pageCursor.current) return;
-        const cursorBefore = pageCursor.current;
-        const appended = await loadNextDatasetPage();
-        if (epoch !== navigationEpoch.current) return;
-        if (appended.length === 0 && cursorBefore === pageCursor.current) return;
+        const cursor = pageCursor.current;
+        if (!cursor) {
+          setEndNotice(queue === "review" ? "已到末尾，沒有符合篩選的待複核影像。" : "已到末尾，沒有符合篩選的未完成影像。");
+          return;
+        }
+        if (seen.has(cursor)) {setDatasetPageError("資料游標重複，請重新載入資料夾。");return;}
+        seen.add(cursor);
+        await loadNextDatasetPage();
+        if (pageCursor.current === cursor) return;
       }
     } finally {
       advancingItemRef.current = false;
@@ -847,10 +1215,12 @@ function Workspace({ client }: { client: HostClient }) {
   }
 
   function persistCurrent(action: "accept" | "review", advance = false) {
+    if (annotationHandoff.current) return;
     const ready = useViewStore.getState().snapshot;
     const control = action === "accept" ? "accept" : "needs_review";
     if (!ready?.controls[control] || savingMaskRef.current || folderActionRef.current || resolvingNavigationRef.current) return;
     if (action === "accept") {
+      if(qa.result?.blocking){setUiError("目前遮罩有阻擋儲存的問題，請先檢查。");return;}
       const key = warningReviewKey(ready, selectedWarnings(ready));
       if (key !== null && confirmedWarnings !== key) {
         setUiError("請檢查目前的遮罩並確認提醒，或按「擴大框」重新產生遮罩。");
@@ -869,7 +1239,7 @@ function Workspace({ client }: { client: HostClient }) {
         if (fit) setComputePhase("fitting-dino");
         await withSnap((session) => {
           if (action === "review") {
-            return client.sessionsNeedsReview(session.protocol_session_id, session.revision, "needs review", grant);
+            return client.sessionsNeedsReview(session.protocol_session_id, session.revision, reviewReason.trim() || "needs review", grant);
           }
           if (session.revision !== ready.revision || session.selected_candidate_id !== ready.selected_candidate_id) {
             throw new Error("目前的遮罩已變更，請檢查後再儲存。");
@@ -917,19 +1287,32 @@ function Workspace({ client }: { client: HostClient }) {
   function previewLabelMe() {
     const current = useViewStore.getState().snapshot;
     if (!current || !client.labelmePreview) return;
+    const request=++labelSequence.current;
+    const valid=()=>labelSequence.current===request && identity===reviewIdentity(useViewStore.getState());
+    setLabelmeCleanupAcknowledged(false);setLabelmePreview(null);
     void client.labelmePreview(current.protocol_session_id)
       .then((preview) => {
+        if(!valid())return;
         setLabelmePreview(preview);
         setLabelmeCleanupAcknowledged(false);
+        setLabelmePreviewCandidate(current.selected_candidate_id ?? null);
       })
-      .catch((error) => setUiError(operatorMessage(error)));
+      .catch((error) => {if(valid())setUiError(operatorMessage(error));});
   }
 
   async function exportLabelMe(reviewPackage = false) {
     const current = useViewStore.getState().snapshot;
-    if (!current || !client.labelmeExport) return;
+    if (annotationHandoff.current || !current || !client.labelmeExport || labelmeBlocked) return;
+    const sequence=labelSequence.current;
     const grant = await ensureOutputGrant();
     if (!grant) return;
+    if(sequence!==labelSequence.current || identity!==reviewIdentity(useViewStore.getState())){
+      const latest=useViewStore.getState().snapshot;
+      if(labelmeCleanupAcknowledged || latest?.protocol_session_id!==current.protocol_session_id ||
+        latest.revision!==current.revision || latest.selected_candidate_id!==current.selected_candidate_id){
+        setUiError("影像或授權已變更，請重新預覽清理差異。");return;
+      }
+    }
     setUiError(null);
     setSaveNote(null);
     try {
@@ -942,7 +1325,8 @@ function Workspace({ client }: { client: HostClient }) {
 
   async function importLabelMe(document: Record<string, unknown> | null, selectedLabel?: string) {
     const current = useViewStore.getState().snapshot;
-    if (!current || !client.labelmeImport) return;
+    if (!current || !client.labelmeImport || returningAnnotation.current) return;
+    const previousChoice = labelChoice?.sessionId === current.protocol_session_id ? labelChoice : null;
     setLabelChoice(null);
     setUiError(null);
     try {
@@ -959,9 +1343,16 @@ function Workspace({ client }: { client: HostClient }) {
         return;
       }
       if (result.snapshot) applySnapshot(result.snapshot as Snapshot);
+      if (annotationHandoff.current && result.snapshot) {
+        annotationHandoff.current.originalCandidate = (result.snapshot as Snapshot).selected_candidate_id ?? null;
+        setTool("roi");
+      }
       setSaveNote("LabelMe 標註已匯入為可編輯草稿。");
       setLabelmeReplaceDraft(false);
     } catch (error) {
+      if (previousChoice && useViewStore.getState().snapshot?.protocol_session_id === current.protocol_session_id) {
+        setLabelChoice(previousChoice);
+      }
       setUiError(operatorMessage(error));
     }
   }
@@ -977,12 +1368,23 @@ function Workspace({ client }: { client: HostClient }) {
     }
   }
 
-  function expandCurrentRoi() {
-    return withSnap((current) =>
-      current.controls.roi && current.user_roi_full?.length === 4
-        ? client.sessionsExpandRoi(current.protocol_session_id, current.revision)
-        : Promise.resolve(current),
-    );
+  function expandCurrentRoi(confirmedIdentity?: string) {
+    const state = useViewStore.getState();
+    const before = state.snapshot;
+    if (!before?.controls.roi || before.user_roi_full?.length !== 4) return;
+    const key = reviewIdentity(state);
+    if (confirmedIdentity && confirmedIdentity !== key) return;
+    if (!confirmedIdentity && (before.workflow_state === "LOCAL_EDITING" ||
+        before.workflow_state === "REFINED_READY" || before.frozen_regions?.length)) {
+      setExpandReview(key);
+      return;
+    }
+    return withSnap(async (current) => {
+      if (key !== reviewIdentity(useViewStore.getState()) || !current.controls.roi) {
+        throw new Error("遮罩已變更，請重新確認是否要擴大黃框。");
+      }
+      return client.sessionsExpandRoi(current.protocol_session_id, current.revision);
+    });
   }
 
   async function extendEditEdge(edge: EditCropEdge, coordinate: number): Promise<Rect | null> {
@@ -1000,6 +1402,7 @@ function Workspace({ client }: { client: HostClient }) {
       current.crop_rect_full?.length !== 4 || current.crop_rect_full[EDIT_CROP_EDGES.indexOf(edge)] !== coordinate) {
       return null;
     }
+    setRoiNote("工作框已延伸，遮罩已保留。請用畫筆補上新區域，目前只能手修。");
     if (after.tool === "extend-edit-edge") setTool("brush");
     return current.crop_rect_full as Rect;
   }
@@ -1013,11 +1416,17 @@ function Workspace({ client }: { client: HostClient }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target;
-      if (e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey ||
+      if (e.defaultPrevented || e.isComposing || e.keyCode===229 || e.altKey || actionsOpen || cutoutPreviewOpen || expandDialog.current?.open ||
+
         dirtyNavigation || folderActionRef.current || savingMaskRef.current ||
         (target instanceof Element && target.closest('input, textarea, select, button, [contenteditable="true"]'))) return;
       const snap = useViewStore.getState().snapshot;
       if (!snap) return;
+      if(e.ctrlKey || e.metaKey){
+        if(e.key.toLowerCase()==="k"){e.preventDefault();setActionsOpen(true);}
+        return;
+      }
+      if (isFinalized(snap) && e.key.toLowerCase() !== "n" && e.key !== "Enter") return;
       if (e.key === "1" || e.key === "2" || e.key === "3") {
         const card = Number(e.key) - 1;
         const id = snap.candidates[card]?.candidate_id;
@@ -1040,8 +1449,8 @@ function Workspace({ client }: { client: HostClient }) {
         );
       } else if (e.key.toLowerCase() === "x" && snap.controls.roi && snap.user_roi_full?.length === 4) {
         void expandCurrentRoi();
-      } else if (e.key.toLowerCase() === "z") {
-        void undoCurrent();
+      } else if (e.key.toLowerCase() === "z" && !e.repeat) {
+        stepHistory("can_undo");
       }
       else if (e.key === " ") {
         e.preventDefault();
@@ -1056,15 +1465,20 @@ function Workspace({ client }: { client: HostClient }) {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [client, engine, items, filteredItems, currentItemId, outputGrantId, statusFilter, itemSearch, setTool, dirtyNavigation, reopenedMaskStatus]);
+  }, [client, engine, items, filteredItems, currentItemId, outputGrantId, statusFilter, itemSearch, setTool, dirtyNavigation, reopenedMaskStatus, actionsOpen, cutoutPreviewOpen, confirmedWarnings, reviewReason, qa.result?.blocking]);
 
-  const displayedError = uiError ?? snapshot?.last_error ?? null;
+  const displayedError = uiError ?? (snapshot?.last_error ? operatorMessage(snapshot.last_error) : null);
   const workflow = snapshot?.workflow_state ?? "NONE";
   const displayedCompute = computePhaseFromJob(computePhase, snapshot?.job);
+  const historyReady = engine === "ready" && !savingMask && !returningMask && !resolvingNavigation &&
+    !folderAction && displayedCompute === "idle";
+  const canUndo = historyReady && canStepHistory(snapshot, "can_undo");
+  const canRedo = historyReady && canStepHistory(snapshot, "can_redo") && Boolean(client.sessionsRedo);
   nativeAppCloseStatus.current = {
     busy:
       Boolean(folderAction) ||
       savingMask ||
+      returningMask ||
       resolvingNavigation ||
       advancingItem ||
       displayedCompute !== "idle" ||
@@ -1219,7 +1633,7 @@ function Workspace({ client }: { client: HostClient }) {
           <div className="workspace-folder">
             <span className="workspace-folder-label">圖片來源</span>
             {datasetDisplayName ? <strong title={datasetDisplayName} data-testid="dataset-folder">{datasetDisplayName}</strong> : null}
-            <button
+            {!activeAnnotation && <button
               type="button"
               className={datasetDisplayName ? "btn header-btn" : "btn header-btn folder-primary"}
               data-testid="open-dataset"
@@ -1227,9 +1641,9 @@ function Workspace({ client }: { client: HostClient }) {
               onClick={openDataset}
             >
               {openingDataset ? "選取圖片資料夾…" : datasetDisplayName ? "更換圖片資料夾" : "開啟圖片資料夾"}
-            </button>
+            </button>}
           </div>
-          <div className="workspace-folder">
+          {!activeAnnotation && <div className="workspace-folder">
             <span className="workspace-folder-label">遮罩輸出</span>
             {outputDisplayName ? (
               <strong title={outputDisplayName} data-testid="output-grant">{outputDisplayName}</strong>
@@ -1245,12 +1659,25 @@ function Workspace({ client }: { client: HostClient }) {
             >
               {folderAction === "output" ? "選取儲存資料夾…" : outputGrantId ? "更改儲存資料夾" : "設定儲存資料夾"}
             </button>
-          </div>
-            {snapshot?.assets.mask && <button type="button" className="btn header-btn" data-testid="labelme-review-package"
+          </div>}
+            {!activeAnnotation && snapshot?.assets.mask && <button type="button" className="btn header-btn" data-testid="labelme-review-package"
+              disabled={labelmeBlocked || !client.labelmeExport}
               title="匯出原圖、目前類別的 LabelMe 多邊形，以及 CV Image Viewer 使用的 YOLO 外接框。"
               onClick={() => void exportLabelMe(true)}>匯出給 Annotation / CV Image Viewer</button>}
-            {snapshot?.persist?.has_labelme_sidecar && <button type="button" className="btn header-btn"
+            {!activeAnnotation && snapshot?.persist?.has_labelme_sidecar && <button type="button" className="btn header-btn"
               data-testid="labelme-import-sidecar" onClick={() => void importLabelMe(null)}>匯入同名 LabelMe</button>}
+            {activeAnnotation && <>
+              {snapshot?.selected_candidate_id && snapshot.selected_candidate_id === annotationHandoff.current?.originalCandidate &&
+                <span className="muted-line" data-testid="handoff-sam-hint">{fromViewer ? (displayedCompute !== "idle" ? "正在依選取框產生遮罩…" : "可重新框選，或用畫筆修正。返回後再由你決定是否接受。") : "拖曳框選以 SAM 產生遮罩，或使用畫筆編輯；儲存並返回後將以結果取代選取的物件。取消交接會保留原標註。"}</span>}
+              <button type="button" className="btn accept" data-testid="return-annotation"
+                disabled={!snapshot?.assets.mask || returningMask || displayedCompute !== "idle" || (fromViewer && snapshot.selected_candidate_id === annotationHandoff.current?.originalCandidate) || isNativeAppJobActive(snapshot?.job?.status)}
+                onClick={() => void returnToAnnotation()}>
+                {returningMask ? "正在帶回 " + returnTarget + "…" : "儲存並返回 " + returnTarget}
+              </button>
+              <button type="button" className="btn header-btn" data-testid="cancel-annotation"
+                disabled={returningMask || displayedCompute !== "idle" || isNativeAppJobActive(snapshot?.job?.status)}
+                onClick={cancelAnnotationHandoff}>取消交接</button>
+            </>}
             {labelChoice && labelChoice.sessionId === snapshot?.protocol_session_id && <label>
               選擇要編輯與匯出的類別
               <select aria-label="選擇要編輯與匯出的類別" value="" onChange={event => {
@@ -1263,6 +1690,27 @@ function Workspace({ client }: { client: HostClient }) {
           <output data-testid="operation-error" role="alert" className="workspace-error">{displayedError}</output>
         ) : null}
       </header>
+      {expandReview && expandReview === identity && (
+        <dialog ref={expandDialog} className="actions-dialog" aria-labelledby="expand-review-title"
+          onCancel={(event) => { event.preventDefault(); setExpandReview(null); }}
+          onKeyDown={(event) => {
+            event.stopPropagation();
+            if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              setExpandReview(null);
+            }
+          }}>
+          <strong id="expand-review-title">重新產生遮罩？</strong>
+          <p>擴大黃框會重新產生候選。若只想多補一小段，請取消並選「延伸工作框 · 保留」。</p>
+          <div className="edit-row">
+            <button type="button" className="btn" onClick={() => setExpandReview(null)}>取消</button>
+            <button type="button" className="btn accept" onClick={() => {
+              setExpandReview(null);
+              void expandCurrentRoi(expandReview);
+            }}>確認重算</button>
+          </div>
+        </dialog>
+      )}
       {dirtyNavigation ? (
         <div className="modal-backdrop" data-testid="dirty-navigation-dialog" role="dialog" aria-modal="true" aria-labelledby="dirty-navigation-title"
           onKeyDown={(event) => {
@@ -1299,9 +1747,9 @@ function Workspace({ client }: { client: HostClient }) {
             value={itemSearch}
             aria-label="搜尋已載入影像"
             placeholder="搜尋已載入影像"
-            onChange={(event) => setItemSearch(event.target.value)}
+            onChange={(event) => {++filterEpoch.current;setEndNotice('');setItemSearch(event.target.value);}}
           />
-          <select data-testid="status-filter" aria-label="依標註狀態篩選" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>
+          <select data-testid="status-filter" aria-label="依標註狀態篩選" value={statusFilter} onChange={(event) => {++filterEpoch.current;setEndNotice('');setStatusFilter(event.target.value);}}>
             <option value="all">全部</option>
             <option value="unstarted">未開始</option>
             <option value="draft">草稿</option>
@@ -1317,10 +1765,13 @@ function Workspace({ client }: { client: HostClient }) {
             <div data-testid="dataset-page-error" className="muted-line" role="alert">{datasetPageError}</div>
           ) : null}
           <div data-testid="work-progress">
-            <div className="muted-line">{`已完成 ${progress.accepted + progress.review} / ${datasetItemCount ?? items.length}（${datasetWorkCounts ? "全資料集" : "已載入項目"}）`}</div>
-            <div className="muted-line">{`已接受 ${progress.accepted} · 草稿 ${progress.draft}`}</div>
+            <div className="muted-line">{`已處理 ${progress.accepted + progress.review} / ${datasetWorkCounts ? datasetItemCount ?? items.length : items.length}（${datasetWorkCounts ? "全資料集" : "已載入項目"}）`}</div>
+            <div className="muted-line">{`已接受 ${progress.accepted}（可供訓練）· 草稿 ${progress.draft}`}</div>
             <div className="muted-line">{`待複核 ${progress.review} · 未解決 ${progress.failure}`}</div>
           </div>
+          <button type="button" className="btn" data-testid="next-review" disabled={!items.length || advancingItem || savingMask || !!dirtyNavigation || activeAnnotation || !!folderAction}
+            onClick={()=>void openNextItem("review")}>下一張待複核</button>
+          {endNotice && <div role="status" className="muted-line">{endNotice}</div>}
           <ul data-testid="item-list">
             {filteredItems.map((item) => (
               <li key={item.item_id}>
@@ -1399,6 +1850,10 @@ function Workspace({ client }: { client: HostClient }) {
       <main className="workspace-main">
         <div className="viewer-shell" ref={viewerShell}>
         <AnnotationCanvas
+          readOnly={isFinalized(snapshot)}
+          handoffImportState={activeAnnotation && annotationHandoff.current?.originalCandidate && !annotationHandoff.current.samStarted
+            ? snapshot?.selected_candidate_id === annotationHandoff.current.originalCandidate ? "untouched" : "edited"
+            : undefined}
           imageUrl={imageUrl}
           maskUrl={maskUrl}
           lockedForegroundUrl={lockedForegroundUrl}
@@ -1406,8 +1861,14 @@ function Workspace({ client }: { client: HostClient }) {
           disagreementUrl={disagreementUrl}
           cropEdgeRiskUrl={cropEdgeRiskUrl}
           cutoutPreview={cutoutPreviewOpen ? {
-            title: cutoutCandidateNumber ? `去背預覽 · 選項 ${cutoutCandidateNumber}` : "去背預覽",
-            onClose: () => setCutoutSessionId(null),
+            client,focusRect,differenceUrl,
+            ...(comparison ? {maskUrl:externalUrl,readOnly:true}:{}),
+            onCompareReference:setReference,
+            onCancelRepair:qa.change ? qa.cancel : undefined,
+            comparePanel:!comparison && (reference || qa.change) ?
+              <QualityPanel qa={qa} url={differenceUrl} compact open={qa.refresh}/> : undefined,
+            title: comparison ? comparison.title+" · 唯讀" : cutoutCandidateNumber ? `去背預覽 · 選項 ${cutoutCandidateNumber}` : "去背預覽",
+            onClose: closeCutout,
             onSelectCandidate: async (candidateId) => {
               await selectCandidate(candidateId);
               const current = useViewStore.getState().snapshot;
@@ -1425,42 +1886,7 @@ function Workspace({ client }: { client: HostClient }) {
             candidateCount: snapshot?.candidates.length ?? 0,
             prototype: snapshot?.prototype,
           })}
-          onRoi={(roi) => {
-            const current = useViewStore.getState().snapshot;
-            if (!current?.controls.roi) return;
-            const classId = current.class_id || useViewStore.getState().items.find(
-              (item) => item.item_id === useViewStore.getState().currentItemId,
-            )?.class_id || DEFAULT_CLASS_ID;
-            setComputePhase("locking-sam");
-            void withSnap((current) =>
-              client.sessionsLockRoi(
-                current.protocol_session_id,
-                current.revision,
-                classId,
-                roi,
-                useViewStore.getState().outputGrantId,
-              ),
-            )
-              .then(() => {
-                const latest = useViewStore.getState();
-                const locked = latest.snapshot;
-                if (!locked || locked.protocol_session_id !== current.protocol_session_id || locked.revision <= current.revision) return;
-                if (latest.viewIntent !== "free") frameLockedRoi(locked.user_roi_full);
-                setRoiNote(null);
-                if (
-                  locked &&
-                  (locked.candidates?.length ?? 0) === 0 &&
-                  locked.workflow_state !== "MANUAL_EMPTY" &&
-                  locked.job?.status !== "failed"
-                ) {
-                  return withSnap((current) =>
-                    client.sessionsPropose(current.protocol_session_id, current.revision),
-                  );
-                }
-                return undefined;
-              })
-              .finally(() => setComputePhase("idle"));
-          }}
+          onRoi={runSamBox}
           onPoint={(x, y, label) => {
             // Read capabilities at pointer time.  Candidate selection and
             // sidecar job completion can land between the render that
@@ -1468,7 +1894,7 @@ function Workspace({ client }: { client: HostClient }) {
             // render closure here silently drops that click.
             const current = useViewStore.getState().snapshot;
             if (!current?.controls.refine) {
-              setUiError("目前已進入手動編輯，SAM 點選暫停；請按「回到 SAM 結果」後再加點或排除。");
+              setUiError("目前無法使用 SAM 補選或排除，請確認選取的遮罩是否支援點選。");
               return;
             }
             void withSnap((current) =>
@@ -1483,6 +1909,10 @@ function Workspace({ client }: { client: HostClient }) {
             // otherwise still carry the previous (disabled) capability.
             const current = useViewStore.getState().snapshot;
             if (!current || points.length === 0 || (!current.controls.local_edit && !editRegion)) return;
+            if (labelChoice?.sessionId === current.protocol_session_id) {
+              setUiError("請先選擇要編輯的標註類別，再開始編輯。");
+              return;
+            }
             const radius = useViewStore.getState().brushRadius;
             void withSnap(async (current) => {
               let active = current;
@@ -1513,19 +1943,24 @@ function Workspace({ client }: { client: HostClient }) {
           }}
           onLockRegion={(x, y) => {
             if (!snapshot?.controls.lock_region) return;
-            void withSnap((current) =>
-              client.sessionsLockRegion(
+            void withSnap(async (current) => {
+              if (!current.controls.lock_region || identity !== reviewIdentity(useViewStore.getState())) {
+                throw new Error("遮罩已變更，請重新點選並確認要鎖定的區塊。");
+              }
+              return client.sessionsLockRegion(
                 current.protocol_session_id,
                 current.revision,
                 x,
                 y,
                 true,
-              ),
-            );
+              );
+            });
           }}
-          onReturnToSam={() => {
-            void returnToSam();
-          }}
+          onImageSizeChange={setImageSize}
+          onEditRegionChange={setEditRegion}
+          extensionRef={extensionRef}
+          onRedoStep={canRedo ? () => stepHistory("can_redo") : undefined}
+          onUndoStep={canUndo ? () => stepHistory("can_undo") : undefined}
           promptMoveMode={Boolean(promptMove && tool === "prompt-select" && selectedPromptId === promptMove.pointId && snapshot?.protocol_session_id === promptMove.sessionId)}
           onPromptMove={(pointId, x, y) => {
             if (!client.sessionsUpdatePrompt) return;
@@ -1551,7 +1986,7 @@ function Workspace({ client }: { client: HostClient }) {
           </div>
         ) : null}
         </div>
-        {snapshot?.controls.accept && engine === "ready" ? (
+        {!activeAnnotation && snapshot?.controls.accept && engine === "ready" ? (
           <div className="save-bar save-bar-editing" data-testid="save-bar" aria-busy={savingMask}>
             <div className="save-bar-copy">
               {savingMask ? <p role="status">正在儲存遮罩…</p> : reviewKey !== null ? (
@@ -1579,16 +2014,16 @@ function Workspace({ client }: { client: HostClient }) {
             <button
               type="button"
               data-testid="save-bar-accept"
-              disabled={savingMask || Boolean(folderAction) || warningConfirmationRequired}
+              disabled={savingMask || Boolean(folderAction) || warningConfirmationRequired || qa.result?.blocking}
               className="btn accept save-bar-accept"
               onClick={() => acceptCurrent(false)}
             >
-              {outputGrantId ? "儲存遮罩" : "選擇資料夾並儲存"}
+              <span data-testid="accept">{outputGrantId ? "儲存遮罩" : "選擇資料夾並儲存"}</span>
             </button>
             <button
               type="button"
               data-testid="save-and-next"
-              disabled={savingMask || Boolean(folderAction) || warningConfirmationRequired}
+              disabled={savingMask || Boolean(folderAction) || warningConfirmationRequired || qa.result?.blocking}
               className="btn header-btn"
               onClick={() => acceptCurrent(true)}
             >
@@ -1602,7 +2037,7 @@ function Workspace({ client }: { client: HostClient }) {
               disabled={!snapshot.controls.needs_review || savingMask || Boolean(folderAction)}
               onClick={needsReviewCurrent}
             >
-              待覆核
+              <span data-testid="needs-review">待覆核</span>
             </button>
           </div>
         ) : null}
@@ -1616,7 +2051,7 @@ function Workspace({ client }: { client: HostClient }) {
               type="button"
               className="btn accept save-bar-accept"
               disabled={!snapshot.controls.next}
-              onClick={openNextItem}
+              onClick={()=>void openNextItem()}
             >
               下一張
             </button>
@@ -1633,7 +2068,7 @@ function Workspace({ client }: { client: HostClient }) {
               className="btn review"
               data-testid="next-after-review"
               disabled={!snapshot.controls.next || advancingItem}
-              onClick={openNextItem}
+              onClick={()=>void openNextItem()}
             >
               下一張
             </button>
@@ -1651,8 +2086,14 @@ function Workspace({ client }: { client: HostClient }) {
         >
           {inspectorCollapsed ? "檢查" : "收合"}
         </button>
-        <div className="inspector-body">
-        <div>
+        {!inspectorCollapsed && <nav className="panel-switch" aria-label="工作面板">
+          {(["candidates","edit","check"] as const).map((name,i)=><button key={name} className="btn" data-testid={"panel-"+name}
+            aria-pressed={panel===name} onClick={()=>jump(name)}>{["候選","修邊","檢查"][i]}</button>)}
+          <button className="btn" title="本機動作（⌘ / Ctrl + K）" aria-haspopup="dialog" data-testid="open-actions"
+            onClick={()=>setActionsOpen(true)}>動作</button>
+        </nav>}
+        <div className="inspector-body" ref={inspectorBody}>
+        <div tabIndex={-1} data-panel="candidates">
           <div className="candidate-heading">
             <div className="section-label">這個框裡的選項</div>
             <button
@@ -1713,6 +2154,7 @@ function Workspace({ client }: { client: HostClient }) {
             ) : null}
           </div>
         </div>
+        <div tabIndex={-1} className="panel-section" data-panel="edit">
         {promptPoints.length > 0 ? (
           <div className="prompt-panel" data-testid="prompt-panel">
             <div className="section-label">SAM 提示點（{promptPoints.length}）</div>
@@ -1947,27 +2389,21 @@ function Workspace({ client }: { client: HostClient }) {
               disabled={!snapshot?.controls.roi || snapshot.user_roi_full?.length !== 4}
               onClick={() => void expandCurrentRoi()}
             >
-              擴大框
+              擴大框（重算候選）
             </button>
             <button
               data-testid="undo"
               className="btn edit-btn"
-              disabled={!snapshot || (snapshot.history ? !snapshot.history.can_undo : false)}
-              onClick={() => void undoCurrent()}
+              disabled={!canUndo}
+              onClick={() => stepHistory("can_undo")}
             >
               復原
             </button>
             <button
               data-testid="redo"
               className="btn edit-btn"
-              disabled={!snapshot?.history?.can_redo || !client.sessionsRedo}
-              onClick={() =>
-                void withSnap((current) =>
-                  client.sessionsRedo
-                    ? client.sessionsRedo(current.protocol_session_id, current.revision)
-                    : Promise.resolve(current),
-                )
-              }
+              disabled={!canRedo}
+              onClick={() => stepHistory("can_redo")}
             >
               重做
             </button>
@@ -1993,32 +2429,17 @@ function Workspace({ client }: { client: HostClient }) {
                 })}
               </ol>
             </details>
-            <button
-              data-testid="run-qa"
-              className="btn edit-btn"
-              disabled={!snapshot || !client.sessionsQa}
-              onClick={() => {
-                if (!snapshot || !client.sessionsQa) return;
-                void client.sessionsQa(snapshot.protocol_session_id).then((result) => setQaResult(result));
-              }}
-            >
-              執行品質檢查
-            </button>
-            {qaResult?.issues?.length ? (
-              <ul data-testid="qa-issues" className="warning-list">
-                {qaResult.issues.map((issue) => (
-                  <li key={`${issue.code}-${issue.bbox?.join(",")}`}>
-                    <button
-                      type="button"
-                      className="qa-issue-link"
-                      onClick={() => issue.bbox && issue.bbox.length === 4 && frameRoi([issue.bbox[0], issue.bbox[1], issue.bbox[2], issue.bbox[3]])}
-                    >
-                      {issue.message}
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            ) : null}
+          </div>
+        </div>
+        </div>
+        <div tabIndex={-1} className="panel-section" data-panel="check">
+          <div className="section-label">逐處檢查</div>
+          <QualityPanel qa={qa} url={differenceUrl} open={()=>{jump("check");qa.refresh();}}
+            enlarge={viewerMaskToken ? ()=>setCutoutSessionId(snapshot?.protocol_session_id ?? null) : undefined}/>
+          {!activeAnnotation && snapshot && <MaskComparisonPanel key={identity} client={client} snapshot={snapshot}
+            open={openExternal} fork={forkDraft} message={operatorMessage} busy={!historyReady || forking}/>}
+          <div className="section-label">LabelMe 清理與輸出</div>
+          <div className="edit-row">
             <button
               data-testid="labelme-preview"
               className="btn edit-btn"
@@ -2027,15 +2448,15 @@ function Workspace({ client }: { client: HostClient }) {
             >
               LabelMe 預覽
             </button>
-            <button
+            {!activeAnnotation && <button
               data-testid="labelme-export"
               className="btn edit-btn"
-              disabled={!snapshot || !client.labelmeExport}
+              disabled={!snapshot || !client.labelmeExport || labelmeBlocked}
               onClick={() => void exportLabelMe()}
             >
               匯出 LabelMe
-            </button>
-            <label className="btn" data-testid="labelme-import">
+            </button>}
+            {!activeAnnotation && <label className="btn" data-testid="labelme-import">
               匯入 LabelMe
               <input
                 type="file"
@@ -2048,7 +2469,7 @@ function Workspace({ client }: { client: HostClient }) {
                   event.currentTarget.value = "";
                 }}
               />
-            </label>
+            </label>}
             {snapshot?.draft?.dirty ? (
               <label className="muted-line">
                 <input
@@ -2065,7 +2486,19 @@ function Workspace({ client }: { client: HostClient }) {
                 {`label=${String(labelmePreview.label ?? "Defect")} · components=${String(labelmePreview.component_count ?? 0)} · polygons=${String(labelmePreview.polygon_count ?? 0)}`}
               </output>
             ) : null}
-            {labelmePreview && Number(labelmePreview.area_delta_fraction ?? 0) > 0.02 ? (
+            {labelmePreview && cleanupAssets && <div className="cleanup-images" data-testid="cleanup-images">
+              {[[original,"原遮罩"],[cleaned,"清理後"],[deltaUrl,"差異"]].map(([src,title])=>
+                <figure key={title}>{src && <img src={src} alt={title!}/>}<figcaption>{title}</figcaption></figure>)}
+              <p>差異 {String(labelmePreview.changed_pixels??"未知")} 像素 · 面積淨變化 {Number(labelmePreview.cleaned_area??0)-Number(labelmePreview.mask_area??0)} px
+                （{(Number(labelmePreview.area_delta_fraction??0)*100).toFixed(2)}%）</p>
+              <small>清理識別碼 {String(labelmePreview.cleanup_id??labelmePreview.cleanup_identity??"未提供")}</small>
+            </div>}
+            {labelmeBlocked && <p className="muted-line" role="status">
+              {blockers.some((issue) => issue.code !== "LABELME_AREA_DELTA") || !cleanupRequired
+                ? "請先檢查並處理阻擋輸出的問題。"
+                : "請先確認清理差異，再匯出 LabelMe。"}
+            </p>}
+            {cleanupRequired ? (
               <button
                 type="button"
                 className={labelmeCleanupAcknowledged ? "btn active" : "btn review"}
@@ -2077,7 +2510,7 @@ function Workspace({ client }: { client: HostClient }) {
             ) : null}
           </div>
         </div>
-        <div className="commit-block">
+        {!activeAnnotation && <div className="commit-block">
           <div className="section-label">儲存</div>
           <p className="commit-hint" data-testid="save-hint">
             {!snapshot?.controls.accept
@@ -2091,30 +2524,22 @@ function Workspace({ client }: { client: HostClient }) {
               還沒選遮罩選項，不能儲存。
             </p>
           ) : null}
-          <button
-            data-testid="accept"
-            className="btn accept"
-            title="空白鍵只儲存，Enter 儲存並下一張"
-            disabled={!snapshot?.controls.accept || engine !== "ready" || warningConfirmationRequired}
-            onClick={() => acceptCurrent(false)}
-          >
-            儲存遮罩
-          </button>
-          <button
-            data-testid="needs-review"
-            className="btn review"
-            title="遮罩不確定時用，不會當成已完成標註"
-            disabled={!snapshot?.controls.needs_review || engine !== "ready"}
-            onClick={needsReviewCurrent}
-          >
-            待覆核
-          </button>
+          {snapshot?.controls.needs_review && <>
+            <label className="muted-line">複核原因（選填）
+              <input value={reviewReason} className="item-search" maxLength={200} list="review-suggestions"
+                placeholder="例如邊界不清" onChange={e=>setReviewReason(e.currentTarget.value)}/>
+            </label>
+            <datalist id="review-suggestions"><option value="邊界不清"/><option value="物件被遮擋"/><option value="類別不確定"/></datalist>
+            {!snapshot.controls.accept && <button data-testid="needs-review" className="btn review"
+              disabled={engine!=="ready" || savingMask} onClick={needsReviewCurrent}>待覆核</button>}
+          </>}
+          {snapshot?.review_reason && <p className="commit-hint">複核原因　{snapshot.review_reason}</p>}
           <button
             data-testid="next-image"
             className="btn"
             disabled={(!snapshot?.controls.next && !reopenedMaskStatus) || advancingItem}
             title={!snapshot?.controls.next && !reopenedMaskStatus ? "先儲存或待覆核" : undefined}
-            onClick={openNextItem}
+            onClick={()=>void openNextItem()}
           >
             下一張
           </button>
@@ -2126,9 +2551,10 @@ function Workspace({ client }: { client: HostClient }) {
           <p className="kbd-legend" data-testid="kbd-legend">
             畫布快捷鍵　1–3 比較遮罩 · 空白鍵儲存 · Enter 儲存並下一張 · Z 復原 · O 隱藏切割 · N 下一張
           </p>
-        </div>
+        </div>}
         </div>
       </section>
+      {actionsOpen && <EditActions crop={snapshot?.crop_rect_full} size={imageSize} reasonFor={actionReason} onRun={runAction} onClose={()=>setActionsOpen(false)}/>}
     </div>
   );
 }

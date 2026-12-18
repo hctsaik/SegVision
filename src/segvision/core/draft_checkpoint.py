@@ -9,6 +9,7 @@ import base64
 import dataclasses
 import hashlib
 import json
+import logging
 import math
 import subprocess
 import sys
@@ -16,18 +17,28 @@ import time
 import uuid
 import zlib
 from enum import Enum
-from typing import Any
+from typing import Any, Never
 
 import numpy as np
 
-from segvision.core.api import AnnotationSession, SegVisionEngine, _mask_fingerprint
 from segvision.application.config import HISTORY_MAX_DEPTH
+from segvision.core.api import AnnotationSession, SegVisionEngine, _mask_fingerprint
 from segvision.core.errors import PersistenceError
 from segvision.core.geometry import extract_crop, reconstruct_full_mask, restore_work_crop
 from segvision.core.recipe import CVRecipe
 from segvision.core.types import (
-    Candidate, CandidateSource, FrozenRegion, GeneratorKind, ModelIdentity,
-    PromptPoint, ProposalDiagnostics, ProposalSet, Provenance, Uncertainty, WarningRecord,
+    Candidate,
+    CandidateSource,
+    FrozenRegion,
+    GeneratorKind,
+    ModelIdentity,
+    PromptBundle,
+    PromptPoint,
+    ProposalDiagnostics,
+    ProposalSet,
+    Provenance,
+    Uncertainty,
+    WarningRecord,
 )
 from segvision.providers.base import EncodedState
 
@@ -228,9 +239,11 @@ def restore_checkpoint(engine: SegVisionEngine, image: np.ndarray, image_id: str
         if not isinstance(value, dict): raise PersistenceError("invalid checkpoint value")
         kind = value.get("type")
         if kind == "enum":
-            cls = _ENUMS.get(value.get("class"))
-            if cls is None: raise PersistenceError("unknown checkpoint enum")
-            return cls(value["value"])
+            enum_name = value.get("class")
+            enum_type = _ENUMS.get(enum_name) if isinstance(enum_name, str) else None
+            if enum_type is None:
+                raise PersistenceError("unknown checkpoint enum")
+            return enum_type(value["value"])
         if kind == "encoded":
             rev, fingerprint = value.get("revision"), value.get("crop_fingerprint")
             if type(rev) is not int or rev < 1 or not isinstance(fingerprint, str):
@@ -268,8 +281,10 @@ def restore_checkpoint(engine: SegVisionEngine, image: np.ndarray, image_id: str
         if kind == "dict":
             return {k: unpack(v) for k, v in value["items"].items()}
         if kind == "object":
-            cls = _CLASSES.get(value.get("class"))
-            if cls is None: raise PersistenceError("unknown checkpoint object")
+            class_name = value.get("class")
+            cls = _CLASSES.get(class_name) if isinstance(class_name, str) else None
+            if cls is None:
+                raise PersistenceError("unknown checkpoint object")
             fields = value.get("fields")
             if not isinstance(fields, dict) or set(fields) != {f.name for f in dataclasses.fields(cls)}:
                 raise PersistenceError("checkpoint object fields mismatch")
@@ -377,7 +392,10 @@ def restore_checkpoint(engine: SegVisionEngine, image: np.ndarray, image_id: str
         core._timing_measurement_status = "not_comparable_clock_discontinuity" if clock_changed else state["timing_measurement_status"]
         core._timing_clock_epoch = state["timing_clock_epoch"] + (1 if clock_changed else 0)
         core._clock_transition_pending = bool(clock_changed or state["clock_transition_pending"])
-        full = reconstruct_full_mask(core.composited_mask, core.context)
+        composited = core.composited_mask
+        if composited is None:
+            raise PersistenceError("draft checkpoint has no working mask")
+        full = reconstruct_full_mask(composited, core.context)
         full[core.locked_foreground_full] = True
         full[core.locked_background_full] = False
         if not np.array_equal(full, expected_mask): raise PersistenceError("checkpoint and draft mask differ")
@@ -389,8 +407,10 @@ def restore_checkpoint(engine: SegVisionEngine, image: np.ndarray, image_id: str
         return core, {"workflow": state["workflow"], "acknowledged": state["acknowledged"], "brush_mode": state["brush_mode"]}
     except Exception as exc:
         for encoded in cache.values():
-            try: engine.backend.release(encoded)
-            except Exception: pass
+            try:
+                engine.backend.release(encoded)
+            except Exception:
+                logging.getLogger(__name__).exception("Failed to release rejected checkpoint state")
         if isinstance(exc, PersistenceError): raise
         raise PersistenceError("draft checkpoint cannot be restored") from exc
 
@@ -406,6 +426,14 @@ def validate_checkpoint_for_save(core: AnnotationSession, checkpoint: dict[str, 
 
         def encode(self, crop_rgb: np.ndarray, *, session_id: str, revision: int, crop_fingerprint: str) -> EncodedState:
             return EncodedState(f"validation-{revision}-{crop_fingerprint}", session_id, revision, crop_fingerprint, None)
+
+        def decode(
+            self, encoded: EncodedState, prompt: PromptBundle, *, multimask_count: int,
+        ) -> Never:
+            raise PersistenceError("draft validation cannot run inference")
+
+        def mask_prompt_from_binary(self, encoded: EncodedState, mask: np.ndarray) -> Never:
+            raise PersistenceError("draft validation cannot generate model prompts")
 
         def release(self, encoded: EncodedState) -> None:
             pass

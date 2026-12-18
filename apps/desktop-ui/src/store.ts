@@ -58,7 +58,7 @@ type ViewState = {
   fitImage: (imageWidth: number, imageHeight: number) => void;
   frameRoi: (roi: Rect) => void;
   actualSize: (imageWidth: number, imageHeight: number) => void;
-  setDataset: (grantId: string, datasetId: string, items: DatasetItemSummary[], itemCount: number) => void;
+  setDataset: (grantId: string | null, datasetId: string, items: DatasetItemSummary[], itemCount: number) => void;
   appendDatasetItems: (items: DatasetItemSummary[]) => void;
   refreshDatasetItemStatuses: (items: DatasetWorkItemStatus[]) => void;
   setOutputGrant: (grantId: string | null, displayName: string | null) => void;
@@ -186,3 +186,12 @@ export const useViewStore = create<ViewState>((set) => ({
   setBrushRadius: (brushRadius) => set({ brushRadius: Math.max(0, Math.min(32, Math.round(brushRadius))) }),
   setSelectedPromptId: (selectedPromptId) => set({ selectedPromptId }),
 }));
+
+/** Host tokens, grants and session identity all participate, even when revision numbers repeat. */
+export function reviewIdentity(state: ViewState) {
+  const snap = state.snapshot;
+  return JSON.stringify([state.datasetId, state.grantId, state.outputGrantId, state.currentItemId,
+    snap?.protocol_session_id, snap?.image_id, snap?.class_id, snap?.revision, snap?.selected_candidate_id, snap?.assets.mask,
+    snap?.assets.locked_background, snap?.assets.locked_foreground, snap?.frozen_regions, snap?.crop_rect_full,
+    snap?.draft?.draft_id, snap?.persist?.kind]);
+}

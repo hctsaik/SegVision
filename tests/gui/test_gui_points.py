@@ -41,6 +41,22 @@ def test_rejected_point_refinement_preserves_previous_mask_and_prompt_history():
     assert len(last_decode["points"]) == 1
 
 
+def test_opposite_points_on_the_same_pixel_are_rejected_before_inference():
+    session, backend = make_session()
+    controller = AnnotationController(session)
+    controller.lock_roi()
+    previous = controller.point(15, 15, 1)
+    decode_calls = len(backend.ledger)
+
+    with pytest.raises(AcceptValidationError, match="POINT_CONSTRAINT_CONFLICT"):
+        controller.point(15, 15, 0)
+
+    assert len(backend.ledger) == decode_calls
+    assert session.selected_candidate is previous
+    assert [(p.x, p.y, p.label) for p in session.prompt_points] == [(15, 15, 1)]
+    assert controller.controls["refine"]
+
+
 def test_point_refinement_remains_available_after_manual_edit_and_undo():
     session, backend = make_session()
     controller = AnnotationController(session)

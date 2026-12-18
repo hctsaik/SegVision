@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -13,9 +14,8 @@ from urllib.parse import urlsplit
 
 import numpy as np
 import pytest
-from PIL import Image
-
 from nativeapp_grant_fixture import folder_grant_manager
+from PIL import Image
 from test_desktop_annotation_loop import ROOT, UI, _free_port, _launch_chromium, _stop, _wait_http
 
 
@@ -94,6 +94,15 @@ def test_managed_workspace_preserves_annotation_tools_and_saved_result(tmp_path:
                     lambda request: api_requests.append(request) if "/v1/" in request.url else None,
                 )
                 page.goto(app_origin)
+                build_version = page.get_by_test_id("build-version")
+                build_stamp = page.locator('meta[name="segvision-build-version"]').get_attribute("content")
+                assert build_stamp is not None and re.fullmatch(r"\d{6}_\d{4}", build_stamp)
+                expect(build_version).to_be_visible()
+                expect(build_version).to_have_text(f"版本 {build_stamp}")
+                requested_version = os.environ.get("SEGVISION_BUILD_VERSION")
+                if requested_version:
+                    assert build_stamp == requested_version
+                expect(page.get_by_test_id("revision")).to_have_text("版次 0")
                 canvas = page.get_by_test_id("annotation-canvas")
                 state = page.get_by_test_id("workflow-state")
                 dialog = page.get_by_test_id("cutout-preview-dialog")
@@ -111,12 +120,25 @@ def test_managed_workspace_preserves_annotation_tools_and_saved_result(tmp_path:
                     expect(canvas).to_have_attribute("data-image-width", "160")
 
                 def point(x: int, y: int) -> tuple[float, float]:
-                    bounds = canvas.bounding_box()
-                    assert bounds
-                    zoom = float(canvas.get_attribute("data-zoom"))
+                    # Warning bars can resize the stage after a stroke or undo.
+                    # Read one coherent transform after ResizeObserver settles.
+                    bounds = page.wait_for_function(
+                        """() => {
+                            const node = document.querySelector('[data-testid=annotation-canvas]');
+                            if (!node?.dataset.imageWidth) return false;
+                            const rect = node.getBoundingClientRect();
+                            const data = node.dataset;
+                            if (Math.round(rect.width) !== Number(data.viewWidth) ||
+                                Math.round(rect.height) !== Number(data.viewHeight)) return false;
+                            return {x: rect.x, y: rect.y, panX: Number(data.panX),
+                                    panY: Number(data.panY), zoom: Number(data.zoom)};
+                        }""",
+                        timeout=2500,
+                    ).json_value()
+                    zoom = bounds["zoom"]
                     position = (
-                        bounds["x"] + float(canvas.get_attribute("data-pan-x")) + (x + 0.5) * zoom,
-                        bounds["y"] + float(canvas.get_attribute("data-pan-y")) + (y + 0.5) * zoom,
+                        bounds["x"] + bounds["panX"] + (x + 0.5) * zoom,
+                        bounds["y"] + bounds["panY"] + (y + 0.5) * zoom,
                     )
                     hit = page.evaluate(
                         """([x,y]) => {
@@ -361,6 +383,76 @@ def test_managed_workspace_preserves_annotation_tools_and_saved_result(tmp_path:
                 selection_posts = [request for request in api_requests[before_comparison:] if request.method == "POST"]
                 assert all(urlsplit(request.url).path.endswith("/select") for request in selection_posts)
                 assert [request.post_data_json["candidate_id"] for request in selection_posts] == expected_selections
+                # A manual view belongs to the operator, even across formal selections
+                # and the single-pane fallback. Read the transform from rendered pixels.
+                open_preview.click()
+                assert_cutout(switched, focused=True)
+                source_canvas = dialog.get_by_test_id("cutout-source-canvas")
+                cutout_pane = dialog.get_by_test_id("cutout-cutout-pane")
+
+                def rendered_view(node):
+                    return node.evaluate("""canvas => {
+                        const bounds = canvas.getBoundingClientRect();
+                        const pane = canvas.parentElement.getBoundingClientRect();
+                        const zoom = bounds.width / canvas.width;
+                        return [Number(canvas.dataset.offsetX) + (pane.x + pane.width/2 - bounds.x)/zoom,
+                                Number(canvas.dataset.offsetY) + (pane.y + pane.height/2 - bounds.y)/zoom, zoom];
+                    }""")
+
+                dialog.get_by_test_id("cutout-zoom-in").click()
+                pane = cutout_pane.bounding_box()
+                assert pane
+                centre_x, centre_y = pane["x"] + pane["width"]/2, pane["y"] + pane["height"]/2
+                page.mouse.move(centre_x, centre_y)
+                page.mouse.down()
+                page.mouse.move(centre_x + 31, centre_y - 24, steps=4)
+                page.mouse.up()
+                manual = rendered_view(preview_canvas)
+                assert manual[2] > focused_scale
+                assert rendered_view(source_canvas) == pytest.approx(manual, abs=0.2)
+                for number in (2, 3, 1):
+                    with mutation("/select") as moved_selection:
+                        page.keyboard.press(str(number))
+                    assert moved_selection.value.ok
+                    switched = moved_selection.value.json()
+                    expect(dialog.get_by_test_id(f"cutout-candidate-{number}")).to_have_attribute("aria-pressed", "true")
+                    expect(preview_canvas).to_be_visible()
+                    assert rendered_view(preview_canvas) == pytest.approx(manual, abs=0.2)
+                    assert rendered_view(source_canvas) == pytest.approx(manual, abs=0.2)
+
+                page.set_viewport_size({"width": 760, "height": 720})
+                expect(source_canvas).not_to_be_visible()
+                dialog.get_by_role("button", name="原圖輪廓", exact=True).click()
+                expect(source_canvas).to_be_visible()
+                expect(preview_canvas).not_to_be_visible()
+                assert rendered_view(source_canvas) == pytest.approx(manual, abs=0.2)
+                dialog.get_by_role("button", name="去背結果", exact=True).click()
+                assert rendered_view(preview_canvas) == pytest.approx(manual, abs=0.2)
+                page.set_viewport_size({"width": 1280, "height": 900})
+                expect(source_canvas).to_be_visible()
+
+                # Comparing real masks is read-only, including number keys and Esc.
+                before_reference = len(api_requests)
+                dialog.get_by_test_id("cutout-compare").click()
+                expect(dialog.get_by_test_id("cutout-reference-2")).to_have_attribute("aria-pressed", "true")
+                current_pixels = mask_pixels(switched) == 255
+                with Image.open(io.BytesIO(load_asset(switched["candidates"][1]["mask_token"]))) as ref_image:
+                    reference_pixels = np.asarray(ref_image.convert("L")) == 255
+                increase = int((reference_pixels & ~current_pixels).sum())
+                decrease = int((current_pixels & ~reference_pixels).sum())
+                assert increase + decrease > 0
+                expect(dialog.get_by_text(f"綠色 · 參照多出 {increase} px", exact=True)).to_be_visible()
+                expect(dialog.get_by_text(f"橙色 · 參照少了 {decrease} px", exact=True)).to_be_visible()
+                page.keyboard.press("3")
+                dialog.get_by_test_id("cutout-reference-3").click()
+                expect(dialog.get_by_test_id("cutout-reference-3")).to_have_attribute("aria-pressed", "true")
+                page.keyboard.press("Escape")
+                expect(dialog).to_be_visible()
+                expect(dialog.get_by_test_id("cutout-candidate-1")).to_have_attribute("aria-pressed", "true")
+                page.keyboard.press("Escape")
+                expect(dialog).not_to_be_visible()
+                assert all(request.method != "POST" or urlsplit(request.url).path.endswith("/qa")
+                           for request in api_requests[before_reference:])
                 with mutation("/expand-roi") as expand_response:
                     page.get_by_test_id("expand-roi").click()
                 expanded = expand_response.value.json()
@@ -408,6 +500,16 @@ def test_managed_workspace_preserves_annotation_tools_and_saved_result(tmp_path:
                 risk = canvas_pixel(*brush_point, wait_for_edge=True)
                 assert risk[0] > risk[1] + 60 and risk[1] > risk[2] + 20, risk
                 expect(page.get_by_test_id("save-bar-accept")).to_be_disabled()
+                before_cancel = len(api_requests)
+                page.get_by_test_id("expand-roi").click()
+                expansion = page.get_by_role("dialog", name="重新產生遮罩？")
+                expect(expansion).to_be_visible()
+                page.keyboard.press("Escape")
+                expect(expansion).not_to_be_visible()
+                expect(state).to_have_attribute("data-state", "LOCAL_EDITING")
+                assert not any(urlsplit(request.url).path.endswith("/expand-roi")
+                               for request in api_requests[before_cancel:])
+                assert canvas_pixel(*brush_point, wait_for_edge=True) == risk
                 with mutation("/undo") as undo_response:
                     page.get_by_test_id("undo").click()
                 assert undo_response.value.ok, undo_response.value.json()
@@ -436,6 +538,16 @@ def test_managed_workspace_preserves_annotation_tools_and_saved_result(tmp_path:
                 lock_tool = page.get_by_test_id("tool-lock-region")
                 lock_tool.click()
                 expect(lock_tool).to_have_attribute("aria-pressed", "true")
+                page.mouse.click(*point(*background))
+                lock_message = page.get_by_test_id("lock-preview")
+                expect(lock_message).to_contain_text("請點選遮罩內要保護的區塊")
+                expect(page.get_by_test_id("confirm-lock-region")).not_to_be_visible()
+                page.mouse.click(*point(*foreground))
+                expect(lock_message).to_contain_text("青綠色區塊")
+                area_match = re.search(r"共 (\d+) 像素", lock_message.inner_text())
+                assert area_match and int(area_match.group(1)) > 1
+                page.get_by_test_id("cancel-lock-region").click()
+                expect(page.get_by_test_id("confirm-lock-region")).not_to_be_visible()
                 page.mouse.click(*point(*foreground))
                 confirm_lock = page.get_by_test_id("confirm-lock-region")
                 expect(confirm_lock).to_be_visible()
@@ -445,6 +557,7 @@ def test_managed_workspace_preserves_annotation_tools_and_saved_result(tmp_path:
                 locked = lock_response.value.json()
                 assert lock_response.value.ok, locked
                 assert len(locked["frozen_regions"]) == 1
+                assert locked["frozen_regions"][0]["area"] == int(area_match.group(1))
                 assert locked["assets"]["locked_foreground"]
                 expect(page.get_by_test_id("region-work-panel")).to_contain_text("已鎖定 1 個區塊")
                 old_pixels = mask_pixels(locked)
@@ -521,6 +634,43 @@ def test_managed_workspace_preserves_annotation_tools_and_saved_result(tmp_path:
                 np.testing.assert_array_equal(final_pixels[:old_height], old_pixels)
                 assert final_pixels[lower_point[1] - old_crop[1], lower_point[0] - old_crop[0]] == 255
                 assert np.count_nonzero(final_pixels[old_height:]) == 1
+
+                # The preview uses image-space coordinates even after a crop expansion.
+                open_preview.click()
+                full_view.click()
+                assert_cutout(final)
+                extra = (lower_point[0] + 1, lower_point[1])
+                dialog.get_by_test_id("cutout-brush").click()
+                def brush_in_preview():
+                    box = preview_canvas.bounding_box()
+                    assert box
+                    page.mouse.click(box["x"] + (extra[0] + 0.5) * box["width"] / rgb.shape[1],
+                                     box["y"] + (extra[1] + 0.5) * box["height"] / rgb.shape[0])
+
+                with mutation("/edits") as stroke:
+                    brush_in_preview()
+                assert stroke.value.ok, stroke.value.json()
+                expected = final_pixels.copy()
+                expected[extra[1] - old_crop[1], extra[0] - old_crop[0]] = 255
+                np.testing.assert_array_equal(mask_pixels(stroke.value.json()), expected)
+                assert_cutout(stroke.value.json())
+                with mutation("/undo") as reverted:
+                    dialog.get_by_test_id("cutout-undo").click()
+                np.testing.assert_array_equal(mask_pixels(reverted.value.json()), final_pixels)
+                assert_cutout(reverted.value.json())
+                with mutation("/redo") as repainted:
+                    dialog.get_by_test_id("cutout-redo").click()
+                np.testing.assert_array_equal(mask_pixels(repainted.value.json()), expected)
+                assert_cutout(repainted.value.json())
+                dialog.get_by_test_id("close-cutout-preview").click()
+                expect(dialog).not_to_be_visible()
+                with mutation("/drafts/load") as restored_draft:
+                    page.get_by_text("target.png", exact=True).click()
+                assert restored_draft.value.ok, restored_draft.value.json()
+                final = restored_draft.value.json()["snapshot"]
+                assert len(final["frozen_regions"]) == 1
+                np.testing.assert_array_equal(mask_pixels(final), expected)
+                expect(state).to_have_attribute("data-state", "LOCAL_EDITING")
 
                 before_edited_preview = len(api_requests)
                 open_preview.click(timeout=5_000)

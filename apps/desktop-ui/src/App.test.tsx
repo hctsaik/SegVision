@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App, editRegionToCrop, operatorMessage, strokePointsToCrop } from "./App";
@@ -81,6 +81,150 @@ function deferred<T>() {
 describe("App", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("keeps the handoff label choices available after a failed import", async () => {
+    const parent = { postMessage: vi.fn() };
+    vi.stubGlobal("parent", parent);
+    vi.stubGlobal("cimHost", { chooseFile: vi.fn() });
+    vi.stubGlobal("NATIVEAPP_LOCAL_API", "");
+    useViewStore.setState({ snapshot: null, datasetId: null, items: [], currentItemId: null, uiError: null });
+    const opened = snap({ protocol_session_id: "task-session", workflow_state: "IMAGE_OPEN", revision: 0,
+      candidates: [], selected_candidate_id: null, controls: { roi: true },
+      assets: { source_image: null, thumbnail: null, mask: null } });
+    const client = host(opened);
+    client.openAnnotationHandoff = vi.fn(async () => ({ dataset_id: "task-dataset",
+      item: { item_id: "task-item", image_id: "part", display_name: "part.png", class_id: "part" },
+      snapshot: opened, choose_label: ["scratch", "dent"] }));
+    client.labelmeImport = vi.fn().mockRejectedValueOnce(new Error("標註範圍沒有像素"))
+      .mockResolvedValueOnce({ snapshot: snap({ protocol_session_id: "task-session", class_id: "dent" }) });
+    render(<App host={client} />);
+    await act(async () => window.dispatchEvent(new MessageEvent("message", {
+      source: parent as unknown as Window, origin: "null", data: {
+        type: "NATIVEAPP_SEGMENTATION_TASK", taskId: "a".repeat(32), name: "part.png",
+        image: new Blob(["part"], { type: "image/png" }), annotation: { shapes: [] },
+      },
+    })));
+    await userEvent.selectOptions(await screen.findByLabelText("選擇要編輯與匯出的類別"), "scratch");
+    expect(await screen.findByRole("alert")).toHaveTextContent("標註範圍沒有像素");
+    await userEvent.selectOptions(await screen.findByLabelText("選擇要編輯與匯出的類別"), "dent");
+    await waitFor(() => expect(client.labelmeImport).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(useViewStore.getState().snapshot?.class_id).toBe("dent"));
+    expect(screen.queryByLabelText("選擇要編輯與匯出的類別")).not.toBeInTheDocument();
+  });
+
+  it("uses the Viewer rectangle once and waits for an explicit return", async () => {
+    const parent = { postMessage: vi.fn() };
+    vi.stubGlobal("parent", parent);
+    vi.stubGlobal("cimHost", { chooseFile: vi.fn() });
+    vi.stubGlobal("NATIVEAPP_LOCAL_API", "");
+    useViewStore.setState({ snapshot: null, datasetId: null, items: [], currentItemId: null, uiError: null });
+    const imported = snap({ protocol_session_id: "viewer", selected_candidate_id: "original",
+      controls: { roi: true, refine: false, local_edit: true }, class_id: "bear" });
+    const client = host(imported);
+    client.openAnnotationHandoff = vi.fn(async () => ({ dataset_id: "task-dataset",
+      item: { item_id: "img", image_id: "img", display_name: "img.jpg", class_id: "bear" },
+      snapshot: imported, choose_label: [] }));
+    client.sessionsLockRoi = vi.fn(async () => snap({protocol_session_id:"viewer",revision:2,
+      selected_candidate_id:null,candidates:[],controls:{roi:true}}));
+    client.sessionsPropose = vi.fn(async () => snap({protocol_session_id:"viewer",revision:3,
+      controls:{roi:true}, assets:{mask:"mask",source_image:null,thumbnail:null}}));
+    render(<App host={client} />);
+    await act(async () => window.dispatchEvent(new MessageEvent("message", {
+      source: parent as unknown as Window, origin: "null", data: {
+        type: "NATIVEAPP_SEGMENTATION_TASK", taskId: "b".repeat(32), name: "img.jpg", originApp:"cv-image-viewer",
+        image: new Blob(["img"], { type:"image/jpeg" }), annotation: {imageWidth:320, imageHeight:240,
+          shapes:[{label:"bear",shape_type:"rectangle",points:[[11,12],[211,178]]}]},
+      },
+    })));
+    await waitFor(()=>expect(client.sessionsPropose).toHaveBeenCalledTimes(1));
+    expect(client.sessionsLockRoi).toHaveBeenCalledWith("viewer",1,"bear",[11,12,211,178],null);
+    expect(client.sessionsLockRoi).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("return-annotation")).toHaveTextContent("儲存並返回 CV Image Viewer");
+    expect(client.sessionsAccept).not.toHaveBeenCalled();
+    expect(parent.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({type:"NATIVEAPP_SEGMENTATION_RETURN"}),"*");
+  });
+
+  it("explains SAM setup for an imported handoff and protects subsequent manual edits", async () => {
+    const parent = { postMessage: vi.fn() };
+    vi.stubGlobal("parent", parent);
+    vi.stubGlobal("cimHost", { chooseFile: vi.fn() });
+    vi.stubGlobal("NATIVEAPP_LOCAL_API", "");
+    useViewStore.setState({ snapshot: null, datasetId: null, items: [], currentItemId: null, uiError: null });
+    const imported = snap({ protocol_session_id: "task-session", workflow_state: "LOCAL_EDITING",
+      controls: { roi: true, refine: false, local_edit: true },
+      candidates: [{ candidate_id: "imported", source: "manual_edit",
+        capabilities: { can_refine: false, can_local_edit: true, can_commit: true }, mask_token: "imported-mask" }],
+      selected_candidate_id: "imported", assets: { source_image: null, thumbnail: null, mask: "imported-mask" } });
+    const client = host(imported);
+    client.openAnnotationHandoff = vi.fn(async () => ({ dataset_id: "task-dataset",
+      item: { item_id: "task-item", image_id: "part", display_name: "part.png", class_id: "part" },
+      snapshot: imported, choose_label: [] }));
+    render(<App host={client} />);
+    await act(async () => window.dispatchEvent(new MessageEvent("message", {
+      source: parent as unknown as Window, origin: "null", data: {
+        type: "NATIVEAPP_SEGMENTATION_TASK", taskId: "a".repeat(32), name: "part.png",
+        image: new Blob(["part"], { type: "image/png" }), annotation: { shapes: [] },
+      },
+    })));
+    expect(await screen.findByTestId("sam-tool-reason")).toHaveTextContent("請先框選");
+    expect(screen.queryByTestId("return-to-sam")).not.toBeInTheDocument();
+    expect(within(screen.getByTestId("sam-tool-reason")).queryByRole("button")).toBeNull();
+    expect(screen.getByTestId("tool-point")).toBeDisabled();
+    await act(async () => useViewStore.getState().applySnapshot({ ...imported,
+      history: { can_undo: true, can_redo: false, operations: [], past_depth: 1, future_depth: 0 },
+      candidates: [{ ...imported.candidates[0], candidate_id: "edited" }], selected_candidate_id: "edited" }));
+    expect(screen.getByTestId("sam-tool-reason")).toHaveTextContent("已有手動修改");
+    expect(screen.getByTestId("sam-tool-reason")).toHaveTextContent("不能用 SAM 覆蓋手動編輯");
+    expect(screen.queryByTestId("return-to-sam")).not.toBeInTheDocument();
+    expect(within(screen.getByTestId("sam-tool-reason")).queryByRole("button")).toBeNull();
+  });
+
+  it("returns a scoped Annotation mask without either folder picker and preserves it on retry", async () => {
+    const parent = { postMessage: vi.fn() };
+    vi.stubGlobal("parent", parent);
+    vi.stubGlobal("cimHost", { chooseFile: vi.fn() });
+    vi.stubGlobal("NATIVEAPP_LOCAL_API", "");
+    const previous = snap({ protocol_session_id: "normal-session" });
+    useViewStore.setState({ snapshot: previous, grantId: "normal-grant", datasetId: "normal-dataset", items: [], currentItemId: null, uiError: null });
+    const imported = snap({ protocol_session_id: "task-session", workflow_state: "LOCAL_EDITING",
+      revision: 2, assets: { source_image: null, thumbnail: null, mask: "edited-mask" } });
+    const client = host(imported);
+    client.openAnnotationHandoff = vi.fn(async () => ({
+      dataset_id: "task-dataset",
+      item: { item_id: "task-item", image_id: "part", display_name: "part.png", class_id: "part" },
+      snapshot: imported,
+      choose_label: [],
+    }));
+    const result = { label: "part", annotation: { imagePath: "part.png", shapes: [] } };
+    client.annotationHandoffResult = vi.fn(async () => result);
+    const taskId = "a".repeat(32);
+    const communicate = (data: Record<string, unknown>, origin = "null") => act(async () => {
+      window.dispatchEvent(new MessageEvent("message", { source: parent as unknown as Window, origin, data }));
+    });
+    render(<App host={client} />);
+    expect(parent.postMessage).toHaveBeenCalledWith({ type: "NATIVEAPP_SEGMENTATION_READY" }, "*");
+    const task = { type: "NATIVEAPP_SEGMENTATION_TASK", taskId, name: "part.png",
+      image: new Blob(["part"], { type: "image/png" }), annotation: { shapes: [] } };
+    await communicate(task, "https://untrusted.example");
+    expect(client.openAnnotationHandoff).not.toHaveBeenCalled();
+    await communicate(task);
+    expect(client.pickerOpenFolder).not.toHaveBeenCalled();
+    const returnButton = await screen.findByTestId("return-annotation");
+    await userEvent.click(returnButton);
+    await waitFor(() => expect(parent.postMessage).toHaveBeenCalledWith({
+      type: "NATIVEAPP_SEGMENTATION_RETURN", taskId, ...result,
+    }, "*"));
+    await communicate({ type: "NATIVEAPP_SEGMENTATION_RETURN_RESULT", taskId, ok: false, error: "另一個視窗已修改這張圖" });
+    expect(await screen.findByRole("alert")).toHaveTextContent("另一個視窗已修改這張圖");
+    expect(useViewStore.getState().snapshot?.protocol_session_id).toBe("task-session");
+    expect(client.sessionsClose).not.toHaveBeenCalled();
+    await userEvent.click(returnButton);
+    await waitFor(() => expect(client.annotationHandoffResult).toHaveBeenCalledTimes(2));
+    await communicate({ type: "NATIVEAPP_SEGMENTATION_RETURN_RESULT", taskId, ok: true });
+    await waitFor(() => expect(useViewStore.getState().snapshot?.protocol_session_id).toBe("normal-session"));
+    expect(client.sessionsClose).toHaveBeenCalledWith("task-session", 2);
+    expect(client.pickerOpenFolder).not.toHaveBeenCalled();
   });
 
   it("restores an existing draft before exposing an editable session", async () => {
@@ -224,7 +368,24 @@ describe("App", () => {
     });
     expect(operatorMessage(error)).toContain("已保留上一個遮罩");
     expect(operatorMessage(error)).toContain("換個位置再點一次");
+    expect(operatorMessage(error)).toContain("管理點位");
     expect(operatorMessage(error)).not.toContain("POINT_CONSTRAINT_VIOLATION");
+  });
+
+  it("explains how to resolve opposite prompts on the same pixel", () => {
+    const message = operatorMessage("POINT_CONSTRAINT_CONFLICT: opposite prompt already exists at this pixel");
+    expect(message).toContain("同一像素已有相反的提示點");
+    expect(message).toContain("管理點位");
+    expect(message).toContain("已保留上一個遮罩");
+  });
+
+  it("shows a recoverable message for a rejected point reported by the session snapshot", () => {
+    const state = snap({ last_error: "refinement rejected: POINT_CONSTRAINT_VIOLATION" });
+    useViewStore.setState({ snapshot: state, uiError: null });
+    render(<App host={host(state)} />);
+    expect(screen.getByTestId("operation-error")).toHaveTextContent("已保留上一個遮罩");
+    expect(screen.getByTestId("operation-error")).toHaveTextContent("換個位置再點一次");
+    expect(screen.getByTestId("operation-error")).not.toHaveTextContent("POINT_CONSTRAINT_VIOLATION");
   });
 
   it("opens a dataset without putting raw paths in the store", async () => {
@@ -547,6 +708,25 @@ describe("App", () => {
     await waitFor(() => expect(client.sessionsExpandRoi).toHaveBeenCalledTimes(3));
   });
 
+  it("lets the operator cancel yellow-box recomputation after drawing without losing work", async () => {
+    const edited = snap({
+      workflow_state: "LOCAL_EDITING", user_roi_full: [3, 6, 20, 30],
+      controls: { roi: true, local_edit: true }, draft: { state: "pending", dirty: true },
+    });
+    const client = host(edited);
+    useViewStore.setState({ snapshot: edited, engine: "ready", uiError: null });
+    render(<App host={client} />);
+    await userEvent.click(screen.getByTestId("expand-roi"));
+    expect(client.sessionsExpandRoi).not.toHaveBeenCalled();
+    const confirm = screen.getByRole("dialog", { name: "重新產生遮罩？" });
+    await userEvent.click(within(confirm).getByRole("button", { name: "取消" }));
+    expect(client.sessionsExpandRoi).not.toHaveBeenCalled();
+    expect(useViewStore.getState().snapshot).toEqual(edited);
+    fireEvent.keyDown(screen.getByTestId("annotation-canvas"), { key: "x" });
+    await userEvent.click(screen.getByRole("button", { name: "確認重算" }));
+    await waitFor(() => expect(client.sessionsExpandRoi).toHaveBeenCalledExactlyOnceWith("s1", 1));
+  });
+
   it("exposes the SAM two-point box and separate edit-area tool before local editing", async () => {
     const state = snap({
       workflow_state: "IMAGE_OPEN",
@@ -768,6 +948,101 @@ describe("App", () => {
     await userEvent.click(screen.getByTestId("tool-point-remove"));
     expect(useViewStore.getState().tool).toBe("point-remove");
     expect(client.sessionsUndo).not.toHaveBeenCalled();
+  });
+
+  describe("single-step manual history", () => {
+    function stroke(depth: number, canRefine = false): Snapshot {
+      const id = `stroke-${depth}`;
+      return snap({
+        workflow_state: "LOCAL_EDITING",
+        controls: { refine: canRefine, local_edit: true, roi: true },
+        candidates: [{
+          candidate_id: id, source: "manual_edit", mask_token: `mask-${depth}`,
+          capabilities: { can_refine: canRefine, can_local_edit: true, can_commit: true },
+        }],
+        selected_candidate_id: id,
+        history: { can_undo: depth > 0, can_redo: false, past_depth: depth, future_depth: 0, operations: [] },
+      });
+    }
+
+    it("stops at the previous manual stroke without searching for SAM", async () => {
+      const second = stroke(2);
+      const first = stroke(1);
+      const client = host(second);
+      vi.mocked(client.sessionsUndo).mockResolvedValueOnce(first).mockResolvedValue(snap());
+      useViewStore.setState({ snapshot: second, tool: "brush", uiError: null });
+      render(<App host={client} />);
+
+      const note = screen.getByTestId("sam-tool-reason");
+      const undo = within(note).getByRole("button");
+      expect(screen.getByTestId("tool-point")).toBeDisabled();
+      expect(screen.getByTestId("tool-point-remove")).toBeDisabled();
+      await userEvent.click(undo);
+      expect(client.sessionsUndo).toHaveBeenCalledTimes(1);
+      expect(client.sessionsUndo).toHaveBeenCalledWith("s1", second.revision);
+      expect(useViewStore.getState().snapshot?.selected_candidate_id).toBe("stroke-1");
+      expect(useViewStore.getState().snapshot?.candidates).toEqual(first.candidates);
+      expect(useViewStore.getState().tool).toBe("brush");
+      expect(undo).toHaveTextContent("復原上一步");
+      expect(note).toHaveTextContent("畫筆");
+      expect(note).not.toHaveTextContent("回到 SAM");
+      expect(client.sessionsSelect).not.toHaveBeenCalled();
+      expect(client.sessionsLockRoi).not.toHaveBeenCalled();
+      expect(client.sessionsPropose).not.toHaveBeenCalled();
+      expect(client.sessionsRefine).not.toHaveBeenCalled();
+    });
+
+    it("switches between brush, SAM prompts and erase without mutations", async () => {
+      const second = stroke(2, true);
+      const client = host(second);
+      useViewStore.setState({ snapshot: second, tool: "roi", uiError: null });
+      render(<App host={client} />);
+      for (const tool of ["brush", "point", "point-remove", "erase", "brush"]) {
+        await userEvent.click(screen.getByTestId(`tool-${tool}`));
+        expect(useViewStore.getState().tool).toBe(tool);
+        expect(useViewStore.getState().snapshot).toBe(second);
+      }
+      for (const request of [client.sessionsUndo, client.sessionsEdit, client.sessionsSelect,
+        client.sessionsLockRoi, client.sessionsPropose, client.sessionsRefine,
+        client.sessionsAccept, client.sessionsNeedsReview]) {
+        expect(request).not.toHaveBeenCalled();
+      }
+    });
+
+    it("ignores key repeat and redoes just one manual step", async () => {
+      const second = stroke(2);
+      const first = stroke(1);
+      first.history = { ...first.history!, can_redo: true, future_depth: 1 };
+      const client = host(second);
+      vi.mocked(client.sessionsUndo).mockResolvedValue(first);
+      client.sessionsRedo = vi.fn(async () => second);
+      useViewStore.setState({ snapshot: second, tool: "erase", uiError: null });
+      render(<App host={client} />);
+      await act(async () => {
+        fireEvent.keyDown(window, { key: "z" });
+        fireEvent.keyDown(window, { key: "z", repeat: true });
+      });
+      expect(client.sessionsUndo).toHaveBeenCalledTimes(1);
+      expect(useViewStore.getState().snapshot?.selected_candidate_id).toBe("stroke-1");
+      await userEvent.click(screen.getByTestId("redo"));
+      expect(client.sessionsRedo).toHaveBeenCalledTimes(1);
+      expect(useViewStore.getState().snapshot?.selected_candidate_id).toBe("stroke-2");
+      expect(useViewStore.getState().tool).toBe("erase");
+    });
+
+    it.each(["LOCAL_EDITING", "ACCEPTED", "NEEDS_REVIEW"])(
+      "does not offer undo without history or while read-only (%s)", async (state) => {
+        const current = { ...stroke(state === "LOCAL_EDITING" ? 0 : 2), workflow_state: state };
+        const client = host(current);
+        useViewStore.setState({ snapshot: current, tool: "brush", uiError: null });
+        render(<App host={client} />);
+        await act(async () => { fireEvent.keyDown(window, { key: "z" }); });
+        expect(client.sessionsUndo).not.toHaveBeenCalled();
+        expect(screen.getByTestId("undo")).toBeDisabled();
+        expect(screen.queryByRole("button", { name: /回到 SAM 結果|復原上一步/ })).toBeNull();
+        if (state !== "LOCAL_EDITING") expect(screen.getByTestId("tool-brush")).toBeDisabled();
+      },
+    );
   });
 
   it("offers a true one-pixel pencil option for local repair", async () => {
@@ -1482,5 +1757,275 @@ describe("App", () => {
       expect(screen.getByTestId("operation-error")).toHaveTextContent("ROI is outside the image");
     });
     expect(client.sessionsLockRoi).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("workbench review", () => {
+  function setup(initial = snap()) {
+    useViewStore.setState({ snapshot: initial, datasetId: "d", currentItemId: "i1", items: [], engine:"ready",
+      uiError:null, outputGrantId:"out", outputDisplayName:"out", inspectorCollapsed:false, railCollapsed:false, reuseLastRoi:true, dinoPrototype:false });
+    return host(initial);
+  }
+
+  it("advances only to a searched review across pages, without applying a carried box", async () => {
+    const client = setup(snap({user_roi_full:[2,3,9,10]}));
+    const page = (id: string, name: string, next_cursor:string|null, status: string) => ({
+      items:[{item_id:id, image_id:id,display_name:name,class_id:"part",status}], next_cursor,
+    });
+    client.datasetsListItems = vi.fn().mockResolvedValueOnce(page("i1","a","a","accepted"))
+      .mockResolvedValueOnce(page("i2","tree","b","needs-review"))
+      .mockResolvedValueOnce(page("i3","Ski-3",null,"needs-review"));
+    render(<App host={client}/>);
+    await userEvent.click(screen.getByTestId("open-dataset"));
+    await waitFor(() => expect(client.sessionsCreate).toHaveBeenCalledTimes(1));
+    await userEvent.type(screen.getByTestId("item-search"),"ski");
+    await userEvent.selectOptions(screen.getByTestId("status-filter"),"needs-review");
+    await userEvent.click(screen.getByTestId("next-review"));
+    await waitFor(() => expect(client.sessionsCreate).toHaveBeenLastCalledWith("d","i3",false));
+    expect(client.sessionsCreate).toHaveBeenCalledTimes(2);
+    expect(client.sessionsLockRoi).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByTestId("next-review"));
+    expect(await screen.findByText(/已到末尾/)).toBeInTheDocument();
+  });
+
+  it("discards stale QA results from an earlier session, even at equal revisions", async () => {
+    const client = setup();
+    const late = deferred<Awaited<ReturnType<NonNullable<HostClient["sessionsQa"]>>>>();
+    client.sessionsQa = vi.fn().mockReturnValueOnce(late.promise).mockResolvedValue({schema_version:1,issues:[],blocking:false});
+    render(<App host={client}/>);
+    await userEvent.click(screen.getByTestId("run-qa"));
+    await waitFor(()=>expect(client.sessionsQa).toHaveBeenCalledWith("s1"));
+    act(()=>useViewStore.getState().applySnapshot(snap({protocol_session_id:"s2"})));
+    expect(await screen.findByText("未發現問題")).toBeVisible();
+    await act(async()=>late.resolve({schema_version:1,issues:[{code:"A",severity:"advisory",message:"wrong item"}],blocking:false}));
+    expect(screen.queryByText("wrong item")).toBeNull();
+  });
+
+  it("shows exact cleanup changes, requires acknowledgement only above 2%, invalidates it after edits", async()=>{
+    const client=setup();
+    const preview={changed_pixels:2,cleanup_id:"a",area_delta_fraction:0,assets:{original_preview:"m",polygon_preview:"p",difference_preview:"d"}};
+    client.labelmePreview=vi.fn().mockResolvedValueOnce(preview).mockResolvedValueOnce({...preview,area_delta_fraction:0.02})
+      .mockResolvedValueOnce({...preview,area_delta_fraction:0.021});
+    render(<App host={client}/>);
+    const button=screen.getByTestId("labelme-preview");
+    await userEvent.click(button);
+    expect(await screen.findByTestId("cleanup-images")).toHaveTextContent("差異 2 像素");
+    expect(screen.getByTestId("cleanup-images").querySelectorAll("img")).toHaveLength(3);
+    await userEvent.click(button);
+    expect(screen.queryByTestId("labelme-ack-cleanup")).toBeNull();
+    await userEvent.click(button);
+    await userEvent.click(await screen.findByTestId("labelme-ack-cleanup"));
+    act(()=>useViewStore.getState().applySnapshot(snap({revision:2})));
+    expect(screen.queryByTestId("labelme-ack-cleanup")).toBeNull();
+    expect(screen.queryByTestId("cleanup-images")).toBeNull();
+  });
+});
+
+describe("workbench safeguards",()=>{
+  function start(changes:Partial<Snapshot>={}) {
+    const initial=snap(changes);
+    useViewStore.setState({snapshot:initial, datasetId:"d", grantId:"g", currentItemId:"i1",
+      items:[
+        {item_id:"i1",image_id:"A",display_name:"old.png",class_id:"part"},
+        {item_id:"i2",image_id:"B",display_name:"ski.png",class_id:"part",status:"needs-review"},
+      ],outputGrantId:"out", outputDisplayName:"A",engine:"ready",uiError:null,inspectorCollapsed:false,railCollapsed:false});
+    return host(initial);
+  }
+  const issue={issue_id:"spot",code:"TINY_COMPONENT",message:"孤立前景",action:"remove_fragment",bbox:[2,3,3,4],severity:"advisory"};
+  const result={schema_version:1,issues:[issue],blocking:false};
+  it("checks the dataset class before showing a comparison on a newly opened image", async () => {
+    const client = start({
+      workflow_state: "IMAGE_OPEN", revision: 0, selected_candidate_id: null, candidates: [],
+      image_id: "A", class_id: null, controls: { mask_comparison: true },
+    });
+    const match = {
+      comparison_id: "comparison", image_id: "A", class_id: "part", source_sha256: "1".repeat(64),
+      prediction: { version: "v2", mask_token: "pred", sha256: "2".repeat(64) },
+      metrics: null, reference: null,
+    };
+    client.sessionsCompareMasks = vi.fn().mockResolvedValueOnce({ ...match, class_id: "other" }).mockResolvedValue(match);
+    render(<App host={client} />);
+    await userEvent.click(screen.getByTestId("compare-masks"));
+    expect(screen.queryByTestId("comparison-result")).toBeNull();
+    expect(await screen.findByText(/配對影像或類別不一致/)).toBeInTheDocument();
+    await userEvent.click(screen.getByTestId("compare-masks"));
+    expect(await screen.findByTestId("comparison-result")).toHaveTextContent("無參考遮罩");
+    await act(async () => {
+      useViewStore.getState().applySnapshot(snap({
+        workflow_state: "IMAGE_OPEN", image_id: "A", revision: 0, candidates: [],
+        selected_candidate_id: null, class_id: "other", controls: { mask_comparison: true },
+      }));
+    });
+    expect(screen.queryByTestId("comparison-result")).toBeNull();
+  });
+
+  it("allows a confirmed LabelMe-only difference without clearing other safeguards", async () => {
+    const client = start();
+    client.sessionsQa = vi.fn().mockResolvedValue({
+      ...result, blocking: true, issues: [{ ...issue, code: "LABELME_AREA_DELTA", severity: "blocking" }],
+    });
+    client.labelmePreview = vi.fn().mockResolvedValue({ cleanup_id: "foo", area_delta_fraction: 0.05 });
+    client.labelmeExport = vi.fn().mockResolvedValue({});
+    render(<App host={client} />);
+    await userEvent.click(screen.getByTestId("panel-check"));
+    await screen.findByTestId("qa-issues");
+    await userEvent.click(screen.getByTestId("labelme-preview"));
+    expect(screen.getByTestId("labelme-export")).toBeDisabled();
+    await userEvent.click(await screen.findByTestId("labelme-ack-cleanup"));
+    await userEvent.click(screen.getByTestId("labelme-export"));
+    expect(client.labelmeExport).toHaveBeenCalledExactlyOnceWith("s1", "out", true, false);
+  });
+
+  it("counts a preserved issue once even when revisiting it", async () => {
+    const client = start();
+    client.sessionsQa = vi.fn().mockResolvedValue(result);
+    render(<App host={client} />);
+    await userEvent.click(screen.getByTestId("panel-check"));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await userEvent.click(await screen.findByRole("button", { name: /孤立前景/ }));
+      await userEvent.click(screen.getByText("保留原樣"));
+    }
+    expect(screen.getByText("共 1 處 · 已保留 1 處")).toBeInTheDocument();
+    expect(client.sessionsEdit).not.toHaveBeenCalled();
+  });
+
+  it("waits for queued edits to report a dirty draft before advancing to review", async () => {
+    const client = start();
+    const pending = deferred<Snapshot>();
+    client.sessionsSelect = vi.fn(() => pending.promise);
+    render(<App host={client} />);
+    await userEvent.click(screen.getByTestId("candidate-1"));
+    expect(client.sessionsSelect).toHaveBeenCalledOnce();
+    await userEvent.click(screen.getByTestId("next-review"));
+    expect(client.sessionsClose).not.toHaveBeenCalled();
+    await act(async () => pending.resolve(snap({ revision: 2, draft: { state: "pending", dirty: true } })));
+    expect(await screen.findByTestId("dirty-navigation-dialog")).toBeInTheDocument();
+    await userEvent.click(screen.getByTestId("dirty-cancel"));
+    expect(client.sessionsCreate).not.toHaveBeenCalled();
+    expect(useViewStore.getState().snapshot?.revision).toBe(2);
+  });
+
+  it("keeps independent QA blockers in effect after acknowledging LabelMe cleanup", async () => {
+    const client = start();
+    client.sessionsQa = vi.fn().mockResolvedValue({
+      ...result, blocking: true, issues: [{ ...issue, severity: "blocking", code: "EMPTY_MASK" }],
+    });
+    client.labelmePreview = vi.fn().mockResolvedValue({ cleanup_id: "c", area_delta_fraction: 0.04 });
+    client.labelmeExport = vi.fn().mockResolvedValue({});
+    render(<App host={client} />);
+    await userEvent.click(screen.getByTestId("panel-check"));
+    await screen.findByTestId("qa-issues");
+    await userEvent.click(screen.getByTestId("labelme-preview"));
+    await userEvent.click(await screen.findByTestId("labelme-ack-cleanup"));
+    await userEvent.click(screen.getByTestId("labelme-export"));
+    expect(client.labelmeExport).not.toHaveBeenCalled();
+  });
+  it("keeps the issue selected on dirty cancel or failed flush and skips every review ROI",async()=>{
+    const client=start({draft:{dirty:true,state:"pending"},user_roi_full:[2,3,6,8]});
+    client.draftsFlush=vi.fn().mockRejectedValue(new Error("草稿寫入失敗"));
+    client.sessionsQa=vi.fn().mockResolvedValue(result);
+    render(<App host={client}/>);
+    await userEvent.click(screen.getByTestId("panel-check"));
+    await userEvent.click(await screen.findByRole("button",{name:/孤立前景/}));
+    const next=screen.getByTestId("next-review");
+    await userEvent.click(next);
+    await userEvent.click(screen.getByTestId("dirty-cancel"));
+    await userEvent.click(next);
+    await userEvent.click(screen.getByTestId("dirty-save"));
+    expect(await screen.findByTestId("operation-error")).toHaveTextContent("草稿寫入失敗");
+    expect(screen.getByRole("button",{name:/孤立前景/})).toHaveAttribute("aria-pressed","true");
+    expect(client.sessionsCreate).not.toHaveBeenCalled();
+    expect(client.sessionsClose).not.toHaveBeenCalled();
+    expect(client.sessionsLockRoi).not.toHaveBeenCalled();
+  });
+  it("does not open stale results after search changes or repeated clicks, and stops a cursor loop", async()=>{
+    const client=start();
+    const response=deferred<Awaited<ReturnType<HostClient["datasetsListItems"]>>>();
+    client.datasetsListItems=vi.fn().mockResolvedValueOnce({items:useViewStore.getState().items.slice(0,1),next_cursor:"p2"})
+      .mockReturnValueOnce(response.promise).mockResolvedValueOnce({items:[],next_cursor:"p3"});
+    render(<App host={client}/>);
+    await userEvent.click(screen.getByTestId("open-dataset"));
+    const next=screen.getByTestId("next-review");
+    fireEvent.click(next);fireEvent.click(next);
+    fireEvent.change(screen.getByTestId("item-search"),{target:{value:"new query"}});
+    await act(async()=>response.resolve({items:[{item_id:"i3",image_id:"ski",class_id:"part",display_name:"ski.png",status:"needs-review"}],next_cursor:"p3"}));
+    expect(client.sessionsCreate).toHaveBeenCalledTimes(1);
+    await userEvent.click(next);
+    expect(await screen.findByTestId("dataset-page-error")).toHaveTextContent("cursor");
+    expect(client.datasetsListItems).toHaveBeenCalledTimes(3);
+    expect(client.sessionsCreate).toHaveBeenCalledTimes(1);
+  });
+  it("distinguishes missing, empty, failed and clean QA on an older host and retries",async()=>{
+    const client=start({controls:{accept:true}});
+    client.sessionsQa=vi.fn().mockRejectedValueOnce(new Error("無法存取")).mockResolvedValueOnce({...result,issues:[],has_mask:false})
+      .mockResolvedValueOnce({...result,blocking:true,issues:[{...issue,code:"EMPTY_MASK",message:"空遮罩"}]}).mockResolvedValueOnce(result);
+    render(<App host={client}/>);
+    await userEvent.click(screen.getByTestId("run-qa"));
+    await userEvent.click(await screen.findByText("重試"));
+    expect(await screen.findByText("無遮罩可檢查")).toBeVisible();
+    await userEvent.click(screen.getByTestId("run-qa"));
+    expect(await screen.findByRole("button",{name:/空遮罩/})).toBeVisible();
+    expect(screen.getByTestId("save-bar-accept")).toBeDisabled();
+    fireEvent.keyDown(window,{key:" "});
+    expect(client.sessionsAccept).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByTestId("run-qa"));
+    await userEvent.click(await screen.findByRole("button",{name:/孤立前景/}));
+    expect(screen.queryByTestId("preview-repair")).toBeNull();
+    expect(screen.getByText(/請在可編輯的遮罩上/)).toBeVisible();
+  });
+  it("keeps typing and composition local and only sends an explicitly chosen reason",async()=>{
+    const client=start({controls:{accept:true,needs_review:true,next:true,local_edit:true},history:{can_undo:true,can_redo:false,operations:[],past_depth:1,future_depth:0}});
+    render(<App host={client}/>);
+    const field=screen.getByLabelText(/複核原因/);
+    fireEvent.compositionStart(field);
+    for(const key of ["Z","n"," ","Enter","1"])fireEvent.keyDown(field,{key,isComposing:true});
+    fireEvent.compositionEnd(field);
+    await userEvent.type(field,"邊界不清");
+    await userEvent.click(screen.getByTestId("open-actions"));
+    const input=screen.getByLabelText("搜尋本機動作");
+    fireEvent.compositionStart(input);
+    fireEvent.change(input,{target:{value:"只留下紅衣服"}});
+    for(const key of ["Z","n"," ","Enter","1"])fireEvent.keyDown(input,{key,isComposing:true});
+    fireEvent.compositionEnd(input);
+    expect(screen.getByText(/找不到動作/)).toBeVisible();
+    fireEvent.keyDown(input,{key:"Escape"});
+    expect(screen.getByTestId("open-actions")).toHaveFocus();
+    for(const method of [client.sessionsUndo,client.sessionsAccept,client.sessionsCreate,client.sessionsSelect,client.sessionsEdit])
+      expect(method).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByTestId("save-bar-review"));
+    expect(client.sessionsNeedsReview).toHaveBeenCalledExactlyOnceWith("s1",1,"邊界不清","out");
+  });
+  it("rejects older cleanup responses and invalidates confirmation when the grant changes",async()=>{
+    const client=start();
+    const pending=deferred<Record<string,unknown>>();
+    client.labelmePreview=vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValueOnce({cleanup_id:"B",label:"latest",area_delta_fraction:0.04});
+    render(<App host={client}/>);
+    await userEvent.click(screen.getByTestId("labelme-preview"));
+    await userEvent.click(screen.getByTestId("labelme-preview"));
+    await userEvent.click(screen.getByTestId("labelme-ack-cleanup"));
+    await act(async()=>pending.resolve({cleanup_id:"A",label:"stale",area_delta_fraction:0.5}));
+    expect(screen.getByTestId("labelme-preview-result")).toHaveTextContent("latest");
+    expect(screen.getByTestId("labelme-ack-cleanup")).toHaveTextContent("已確認");
+    act(()=>useViewStore.getState().setOutputGrant("out-B","B"));
+    expect(screen.queryByTestId("labelme-ack-cleanup")).toBeNull();
+  });
+  it("keeps only the latest QA result and never applies a cancelled or stale preview",async()=>{
+    const client=start({controls:{local_edit:true,local_repair:true}});
+    const first=deferred<typeof result>();
+    const pending=deferred<Awaited<ReturnType<NonNullable<HostClient["sessionsRepairPreview"]>>>>();
+    client.sessionsQa=vi.fn().mockReturnValueOnce(first.promise).mockResolvedValue(result);
+    client.sessionsRepairPreview=vi.fn().mockReturnValue(pending.promise);
+    client.sessionsRepairApply=vi.fn();
+    render(<App host={client}/>);
+    await userEvent.click(screen.getByTestId("run-qa"));
+    await waitFor(()=>expect(client.sessionsQa).toHaveBeenCalledOnce());
+    await userEvent.click(screen.getByTestId("run-qa"));
+    await userEvent.click(await screen.findByRole("button",{name:/孤立前景/}));
+    await act(async()=>first.resolve({...result,issues:[]}));
+    await userEvent.click(screen.getByTestId("preview-repair"));
+    act(()=>useViewStore.getState().applySnapshot(snap({revision:2})));
+    await act(async()=>pending.resolve({preview_id:"old",issue_id:"spot",base_revision:1,action:issue.action,bbox:issue.bbox,pixels:1,difference_preview:"delta"}));
+    expect(screen.queryByTestId("apply-repair")).toBeNull();
+    expect(client.sessionsRepairApply).not.toHaveBeenCalled();
   });
 });

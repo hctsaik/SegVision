@@ -102,6 +102,9 @@ def test_chromium_open_overlay_roi_and_persisted_outcome(
         manifest_path = dataset_root / "manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         manifest["items"].append("part_b.png")
+        for name in [*(f"sample-{i}.png" for i in range(30)), "ski-3.png"]:
+            Image.fromarray(next_rgb).save(dataset_root / name)
+            manifest["items"].append(name)
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     secret = "e2e-secret"
     ui_port = _free_port()
@@ -356,6 +359,7 @@ def test_chromium_open_overlay_roi_and_persisted_outcome(
                 ).json()
                 assert next_snapshot["image_id"] == "part_b"
                 assert next_snapshot["workflow_state"] == "IMAGE_OPEN"
+                _review_journey(page, dataset_root, output, next_rgb, headers, sidecar_port)
             assert not page_errors
             assert not console_errors
             browser.close()
@@ -801,3 +805,124 @@ def test_nativeapp_engine_restart_clears_transient_health_error(tmp_path: Path):
             browser.close()
     finally:
         _stop(host)
+
+
+def _review_journey(page, root, output, rgb, headers, port):
+    """Use real files, a real session and a synthetic 33rd image for the review queue."""
+    import httpx
+    from playwright.sync_api import expect
+
+    from segvision.adapters import AcceptedStore, ReviewStore
+    from segvision.core.api import SegVisionEngine
+    from segvision.providers.fake import FakeBackend, FakeDecode
+
+    def sha(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    mask = np.zeros(rgb.shape[:2], dtype=bool)
+    mask[32:70, 40:90] = True
+    mask[18, 20] = mask[19, 21] = True
+    engine = SegVisionEngine(FakeBackend(initial=FakeDecode((mask,))))
+
+    def selected(image_id):
+        core = engine.start(rgb, image_id, "part", (0, 0, 160, 120))
+        core.select(core.propose().candidates[0].candidate_id)
+        return core
+
+    ReviewStore(output).save_review(selected("ski-3").needs_review("邊界不清", include_draft=True))
+    AcceptedStore(output).save(selected("sample-0").accept(acceptance_actor="scripted_test"))
+    before = {p: sha(p) for p in [*output.rglob("*"), *root.glob("*.png")] if p.is_file()}
+
+    def pair_file(name, start):
+        pixels = np.zeros_like(mask, dtype=np.uint8)
+        pixels[10, start:start+3] = 255
+        path = root / name
+        Image.fromarray(pixels).save(path)
+        return {"file": name, "sha256": sha(path), "version": name}
+
+    pair = {"image_id": "ski-3", "class_id": "part", "width": 160, "height": 120,
+            "source_sha256": hashlib.sha256(rgb.tobytes()).hexdigest(),
+            "prediction": pair_file("pred.png", 40), "reference": pair_file("ref.png", 41)}
+    (root / "mask-pairs.json").write_text(json.dumps({"schema_version": 1, "items": [pair]}))
+    page.get_by_test_id("choose-output").click()
+    expect(page.get_by_test_id("work-progress")).to_contain_text("待複核 2")
+    page.get_by_test_id("item-search").fill("ski")
+    page.get_by_test_id("status-filter").select_option("needs-review")
+    with page.expect_response(lambda r: r.url.endswith("/v1/sessions")) as opened:
+        page.get_by_test_id("next-review").click()
+    saved = opened.value.json()
+    assert saved["image_id"] == "ski-3" and saved["workflow_state"] == "IMAGE_OPEN"
+    assert saved["review_reason"] == "邊界不清"
+    assert not saved["selected_candidate_id"]
+    page.get_by_test_id("panel-check").click()
+    issues = page.get_by_test_id("qa-issues")
+    fragments = issues.get_by_role("button").filter(has_text="孤立")
+    expect(fragments).to_have_count(2)
+    fragments.first.click()
+    page.get_by_role("button", name="保留原樣", exact=True).click()
+    expect(fragments.first).to_contain_text("已保留")
+    expect(fragments.last).to_have_attribute("aria-pressed", "true")
+    # Simulate a transient unavailable host without changing the valid pair.
+    def unavailable(route):
+        route.fulfill(status=200, content_type="application/json", body='{"image_id":"wrong-source"}')
+
+    page.route("**/compare-masks", unavailable, times=1)
+    page.get_by_test_id("compare-masks").click()
+    expect(page.get_by_text("配對影像或類別不一致。")).to_be_visible()
+    expect(page.get_by_test_id("comparison-result")).to_have_count(0)
+    page.get_by_test_id("compare-masks").click()
+    metrics = page.get_by_test_id("comparison-result")
+    expect(metrics).to_contain_text("IoU 0.5000")
+    expect(metrics).to_contain_text("Dice 0.6667")
+    expect(metrics).to_contain_text("多選 FP 1")
+    expect(metrics).to_contain_text("漏選 FN 1")
+    metrics.get_by_text("多選 FP 1").click()
+    dialog = page.get_by_test_id("cutout-preview-dialog")
+    expect(dialog.get_by_test_id("cutout-preview-canvas")).to_be_visible()
+    expect(dialog.get_by_test_id("cutout-brush")).to_have_count(0)
+    dialog.get_by_test_id("close-cutout-preview").click()
+    page.get_by_test_id("revision-draft").click()
+    page.get_by_role("button", name="取消", exact=True).click()
+    page.get_by_test_id("revision-draft").click()
+    with page.expect_response(lambda r: r.url.endswith("/revision-draft")) as created:
+        page.get_by_role("button", name="確認建立", exact=True).click()
+    assert created.value.ok, created.value.json()
+    draft = created.value.json()
+    assert draft["controls"]["local_edit"] and not draft["controls"]["refine"]
+
+    def pixels(token):
+        response = httpx.get(f"http://127.0.0.1:{port}/v1/assets/{token}", headers=headers)
+        response.raise_for_status()
+        return np.asarray(Image.open(io.BytesIO(response.content))) > 0
+
+    np.testing.assert_array_equal(pixels(draft["assets"]["mask"]), mask)
+    page.get_by_test_id("labelme-preview").click()
+    expect(page.get_by_test_id("cleanup-images").locator("img")).to_have_count(3)
+    expect(fragments).to_have_count(2)
+    fragments.last.click()
+    page.get_by_test_id("open-actions").click()
+    actions = page.get_by_test_id("actions-dialog")
+    actions.get_by_role("textbox").fill("碎片")
+    actions.get_by_text("預覽移除碎片", exact=True).click()
+    with page.expect_response(lambda r: r.url.endswith("/repair-preview")) as pending:
+        actions.get_by_text("確認預覽移除碎片", exact=True).click()
+    assert pending.value.ok, pending.value.json()
+    diff = pixels(pending.value.json()["difference_preview"])
+    assert int(diff.sum()) == 1 and diff[19, 21]
+    page.get_by_text("取消修補", exact=True).click()
+    expect(page.get_by_test_id("repair-result")).to_have_count(0)
+    with page.expect_response(lambda r: r.url.endswith("/repair-preview")) as repeated:
+        page.get_by_test_id("preview-repair").click()
+    np.testing.assert_array_equal(pixels(repeated.value.json()["difference_preview"]), diff)
+    with page.expect_response(lambda r: r.url.endswith("/repair-apply")) as applied:
+        page.get_by_test_id("apply-repair").click()
+    assert applied.value.ok, applied.value.json()
+    np.testing.assert_array_equal(pixels(applied.value.json()["assets"]["mask"]), mask ^ diff)
+    expect(fragments).to_have_count(1)
+    for width, height in ((1280, 720), (1920, 1080)):
+        page.set_viewport_size({"width": width, "height": height})
+        for section in ("edit", "candidates", "check"):
+            page.get_by_test_id("panel-" + section).click()
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        expect(page.get_by_test_id("save-bar-accept")).to_be_in_viewport()
+    assert before == {p: sha(p) for p in before}

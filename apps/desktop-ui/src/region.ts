@@ -159,3 +159,26 @@ export function regionBadge(input: {
   if (input.dinoMatched) return "黃框＝搜尋範圍，不是切割結果";
   return "黃框＝搜尋範圍，不是切割結果";
 }
+
+/** Mirror core.lock_component on the selected crop. QA uses a different, 4-neighbour rule. */
+export function lockComponent(mask: Uint8Array, width: number, height: number, x: number, y: number) {
+  const seed = y * width + x;
+  if (mask.length !== width * height || x < 0 || y < 0 || x >= width || y >= height || !mask[seed]) return null;
+  const pixels = new Uint8Array(mask.length);
+  const queue = new Uint32Array(mask.length);
+  let area = 1;
+  queue[0] = seed;
+  pixels[seed] = 1;
+  for (let head = 0; head < area; head++) {
+    const px = queue[head] % width, py = Math.floor(queue[head] / width);
+    for (let j = Math.max(0, py - 1); j <= Math.min(height - 1, py + 1); j++) {
+      for (let i = Math.max(0, px - 1); i <= Math.min(width - 1, px + 1); i++) {
+        const index = j * width + i;
+        if (!mask[index] || pixels[index]) continue;
+        pixels[index] = 1;
+        queue[area++] = index;
+      }
+    }
+  }
+  return {area, pixels};
+}

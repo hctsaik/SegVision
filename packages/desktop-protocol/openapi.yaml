@@ -12,6 +12,82 @@ security:
 tags:
   - name: control
 paths:
+  /v1/sessions/{session_id}/repair-preview:
+    post:
+      operationId: sessions.repair_preview
+      tags: [control]
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RepairPreviewRequest" }
+      responses:
+        "200":
+          description: RepairPreview
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RepairPreview" }
+        default:
+          $ref: "#/components/responses/Error"
+  /v1/sessions/{session_id}/repair-apply:
+    post:
+      operationId: sessions.repair_apply
+      tags: [control]
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RepairApplyRequest" }
+      responses:
+        "200":
+          description: Snapshot
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Snapshot" }
+        default:
+          $ref: "#/components/responses/Error"
+  /v1/sessions/{session_id}/compare-masks:
+    post:
+      operationId: sessions.compare_masks
+      tags: [control]
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CompareMasksRequest" }
+      responses:
+        "200":
+          description: MaskComparison
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MaskComparison" }
+        default:
+          $ref: "#/components/responses/Error"
+  /v1/sessions/{session_id}/revision-draft:
+    post:
+      operationId: sessions.revision_draft
+      tags: [control]
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RevisionDraftRequest" }
+      responses:
+        "200":
+          description: Snapshot
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Snapshot" }
+        default:
+          $ref: "#/components/responses/Error"
   /v1/health:
     get:
       operationId: health
@@ -764,6 +840,86 @@ components:
         request_id: { type: string, minLength: 1 }
         session_id: { type: string }
         base_revision: { type: integer, minimum: 0 }
+    RepairPreviewRequest:
+      allOf:
+        - $ref: "#/components/schemas/MutationEnvelope"
+        - type: object
+          required: [candidate_id, issue_id, action]
+          properties:
+            candidate_id: { type: string, minLength: 1 }
+            issue_id: { type: string, minLength: 1 }
+            action: { enum: [remove_fragment, fill_hole, use_reference] }
+            reference_id: { type: [string, "null"] }
+            clip_rect: { type: [array, "null"], minItems: 4, maxItems: 4, items: { type: integer } }
+      unevaluatedProperties: false
+    RepairApplyRequest:
+      allOf:
+        - $ref: "#/components/schemas/MutationEnvelope"
+        - type: object
+          required: [preview_id]
+          properties:
+            preview_id: { type: string, minLength: 1 }
+      unevaluatedProperties: false
+    CompareMasksRequest:
+      allOf:
+        - $ref: "#/components/schemas/MutationEnvelope"
+        - type: object
+          properties:
+            grant_id: { type: string, minLength: 1 }
+      unevaluatedProperties: false
+    RevisionDraftRequest:
+      allOf:
+        - $ref: "#/components/schemas/MutationEnvelope"
+        - type: object
+          properties:
+            grant_id: { type: string, minLength: 1 }
+            comparison_id: { type: [string, "null"] }
+      unevaluatedProperties: false
+    RepairPreview:
+      type: object
+      required: [preview_id, issue_id, base_revision, difference_preview, action, bbox, pixels]
+      properties:
+        preview_id: { type: string }
+        issue_id: { type: string }
+        base_revision: { type: integer }
+        difference_preview: { type: string }
+        action: { type: string }
+        bbox: { type: array, items: { type: integer }, minItems: 4, maxItems: 4 }
+        pixels: { type: integer, minimum: 1 }
+    ComparedSource:
+      type: object
+      required: [version, sha256, mask_token]
+      properties:
+        version: { type: string }
+        sha256: { type: string }
+        mask_token: { type: string }
+    MaskComparison:
+      type: object
+      required: [comparison_id, image_id, class_id, source_sha256, prediction, reference, metrics]
+      properties:
+        comparison_id: { type: string }
+        image_id: { type: string }
+        class_id: { type: string }
+        source_sha256: { type: string }
+        prediction: { $ref: "#/components/schemas/ComparedSource" }
+        reference:
+          oneOf:
+            - $ref: "#/components/schemas/ComparedSource"
+            - { type: "null" }
+        metrics:
+          type: [object, "null"]
+          required: [fp, fn, iou, dice, boundary_f1, tolerance_px, fp_bbox, fn_bbox, fp_token, fn_token]
+          properties:
+            fp: { type: integer, minimum: 0 }
+            fn: { type: integer, minimum: 0 }
+            iou: { type: number, minimum: 0, maximum: 1 }
+            dice: { type: number, minimum: 0, maximum: 1 }
+            boundary_f1: { type: number, minimum: 0, maximum: 1 }
+            tolerance_px: { type: number, minimum: 2 }
+            fp_bbox: { type: [array, "null"], items: { type: integer }, minItems: 4, maxItems: 4 }
+            fn_bbox: { type: [array, "null"], items: { type: integer }, minItems: 4, maxItems: 4 }
+            fp_token: { type: string }
+            fn_token: { type: string }
     DatasetOpenRequest:
       allOf:
         - $ref: "#/components/schemas/MutationEnvelope"
@@ -771,6 +927,7 @@ components:
           required: [grant_id]
           properties:
             grant_id: { type: string }
+            validate_only: { type: boolean }
             grant_kind:
               type: string
               enum: [dataset]
@@ -998,6 +1155,7 @@ components:
         - assets
         - controls
       properties:
+        review_reason: { type: string }
         protocol_session_id: { type: string }
         workflow_state: { type: string }
         revision: { type: integer, minimum: 0 }

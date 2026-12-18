@@ -98,9 +98,67 @@ def test_unknown_operation(client: TestClient):
     assert r.json()["code"] == "unsupported_operation"
 
 
+def test_annotation_handoff_edits_and_returns_only_the_bound_image(client: TestClient, dataset: Path):
+    task = _rid()
+    image = (dataset / "part.png").read_bytes()
+    annotation = {
+        "imagePath": "檢查.png", "imageWidth": 50, "imageHeight": 40, "shapes": [
+            {"label": "scratch", "shape_type": "rectangle", "points": [[18, 14], [32, 28]]},
+        ],
+    }
+    metadata = json.dumps({"task_id": task, "name": "檢查.png", "annotation": annotation}).encode()
+    upload = len(metadata).to_bytes(4, "big") + metadata + image
+    upload_headers = {**HEADERS, "content-type": "application/octet-stream"}
+    endpoint = "/v1/assets/annotation-handoff"
+    assert client.post(endpoint, content=upload).status_code == 401
+    opened = client.post(endpoint, headers=upload_headers, content=upload)
+    assert opened.is_success, opened.text
+    snapshot = opened.json()["snapshot"]
+    assert opened.json()["item"]["display_name"] == "檢查.png"
+    assert snapshot["workflow_state"] == "LOCAL_EDITING"
+    assert snapshot["class_id"] == "scratch"
+    assert client.post(endpoint, headers=upload_headers, content=upload).status_code == 400
+
+    def result(current: dict, task_id: str = task):
+        return client.post(
+            f"/v1/annotation-handoffs/{task_id}/result", headers=HEADERS,
+            json={"request_id": _rid(), "session_id": snapshot["protocol_session_id"],
+                  "base_revision": current["revision"], "candidate_id": current["selected_candidate_id"]},
+        )
+
+    first = result(snapshot)
+    assert first.is_success, first.text
+    session_path = f"/v1/sessions/{snapshot['protocol_session_id']}"
+    edit = client.post(f"{session_path}/edits", headers=HEADERS, json={
+        "request_id": _rid(), "base_revision": snapshot["revision"], "operation": "brush",
+        "points": [[30, 20], [36, 20]], "radius": 1,
+    })
+    assert edit.is_success, edit.text
+    updated = edit.json()
+    assert updated["selected_candidate_id"] != snapshot["selected_candidate_id"]
+    assert result(snapshot).status_code == 409
+    assert result(updated, _rid()).status_code == 404
+    returned = result(updated)
+    assert returned.is_success, returned.text
+    labelme = returned.json()["annotation"]
+    assert returned.json()["label"] == "scratch"
+    assert labelme["imagePath"] == "檢查.png"
+    assert labelme["imageWidth"] == 50
+    assert labelme["imageHeight"] == 40
+    assert labelme["shapes"] != first.json()["annotation"]["shapes"]
+    assert all(shape["shape_type"] == "polygon" for shape in labelme["shapes"])
+    closed = client.post(f"{session_path}/close", headers=HEADERS,
+                         json={"request_id": _rid(), "base_revision": updated["revision"]})
+    assert closed.is_success, closed.text
+    assert result(updated).status_code == 404
+    assert client.post(endpoint, headers=upload_headers, content=upload).is_success
+    assert not (dataset / "part.json").exists()
+
+
 def test_cancel_running_or_old_job_never_marks_current_work_cancelled(client: TestClient):
     from threading import Event
     from types import SimpleNamespace
+
     from segvision.runtime.jobs import Job
 
     application = client.app.state.application
@@ -136,6 +194,7 @@ def test_cancel_running_or_old_job_never_marks_current_work_cancelled(client: Te
 def test_cancel_queued_job_reports_cancelled_without_running_it(client: TestClient):
     from threading import Event
     from types import SimpleNamespace
+
     from segvision.runtime.jobs import Job
 
     application = client.app.state.application
@@ -171,6 +230,7 @@ def test_cancel_queued_job_reports_cancelled_without_running_it(client: TestClie
 def test_close_during_running_proposal_keeps_session_and_result(client: TestClient, dataset: Path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
+
     from segvision.gui.controller import AnnotationController
 
     opened = _open(client, dataset)
@@ -692,6 +752,7 @@ def test_corrupt_review_draft_is_reported_without_modifying_sidecar(dataset: Pat
 
 def test_missing_accepted_schema_reports_repair_without_changing_data(client: TestClient, dataset: Path, tmp_path: Path, monkeypatch):
     from dataclasses import replace
+
     import segvision.adapters.png_sidecar as persistence
     from tests.e2e.test_persistence_faults import committed
 
@@ -1459,3 +1520,120 @@ def test_import_segvision_does_not_bind_port():
 
     importlib.reload(segvision)
     assert hasattr(segvision, "SegVisionEngine")
+
+@pytest.mark.parametrize("shapes,selected_label", [
+    ([], None),
+    ([{"label": "scratch", "shape_type": "rectangle", "points": [[18, 14], [32, 28]]}], None),
+    ([{"label": "scratch", "shape_type": "polygon", "points": [[18, 14], [32, 14], [30, 28], [18, 28]]}], None),
+    ([{"label": "scratch", "shape_type": "rectangle", "points": [[18, 14], [32, 28]]},
+      {"label": "dent", "shape_type": "rectangle", "points": [[3, 3], [8, 8]]}], "scratch"),
+])
+def test_annotation_handoff_can_start_sam_and_return(client: TestClient, dataset: Path, shapes, selected_label):
+    task = _rid()
+    annotation = {"imagePath": "part.png", "imageWidth": 50, "imageHeight": 40, "shapes": shapes}
+    metadata = json.dumps({"task_id": task, "name": "part.png", "annotation": annotation}).encode()
+    upload = len(metadata).to_bytes(4, "big") + metadata + (dataset / "part.png").read_bytes()
+    response = client.post("/v1/assets/annotation-handoff", headers={**HEADERS, "content-type": "application/octet-stream"}, content=upload)
+    assert response.is_success, response.text
+    opened = response.json()
+    snap = opened["snapshot"]
+    sid = snap["protocol_session_id"]
+    if selected_label:
+        assert set(opened["choose_label"]) == {"scratch", "dent"}
+        imported = client.post("/v1/labelme/import", headers=HEADERS, json={
+            "request_id": _rid(), "session_id": sid, "base_revision": snap["revision"],
+            "use_sidecar": True, "preserve_label": True, "selected_label": selected_label,
+        })
+        assert imported.is_success, imported.text
+        snap = imported.json()["snapshot"]
+    source_id = snap["selected_candidate_id"]
+    roi = client.post(f"/v1/sessions/{sid}/lock-roi", headers=HEADERS, json={
+        "request_id": _rid(), "base_revision": snap["revision"], "class_id": snap["class_id"] or opened["item"]["class_id"],
+        "roi_xyxy": [10, 8, 38, 36],
+    })
+    assert roi.is_success, roi.text
+    sam = roi.json()
+    assert sam["revision"] > snap["revision"]
+    assert sam["controls"]["refine"]
+    assert sam["selected_candidate_id"] != source_id
+    refined = client.post(f"/v1/sessions/{sid}/refinements", headers=HEADERS, json={
+        "request_id": _rid(), "base_revision": sam["revision"], "x": 20, "y": 20, "label": 1,
+    })
+    assert refined.is_success, refined.text
+    snap = refined.json()
+    returned = client.post(f"/v1/annotation-handoffs/{task}/result", headers=HEADERS, json={
+        "request_id": _rid(), "session_id": sid, "base_revision": snap["revision"],
+        "candidate_id": snap["selected_candidate_id"],
+    })
+    assert returned.is_success, returned.text
+    assert returned.json()["annotation"]["shapes"]
+    assert returned.json()["label"] == snap["class_id"]
+
+@pytest.mark.parametrize("failure", ["manual-edit", "model-error"])
+def test_annotation_handoff_never_loses_import_on_sam_failure(client: TestClient, dataset: Path, monkeypatch, failure):
+    task = _rid()
+    shapes = [{"label": "scratch", "shape_type": "rectangle", "points": [[18, 14], [32, 28]]}]
+    annotation = {"imagePath": "part.png", "imageWidth": 50, "imageHeight": 40, "shapes": shapes}
+    metadata = json.dumps({"task_id": task, "name": "part.png", "annotation": annotation}).encode()
+    upload = len(metadata).to_bytes(4, "big") + metadata + (dataset / "part.png").read_bytes()
+    opened = client.post("/v1/assets/annotation-handoff", headers={**HEADERS, "content-type": "application/octet-stream"}, content=upload).json()
+    snap = opened["snapshot"]
+    sid = snap["protocol_session_id"]
+    path = f"/v1/sessions/{sid}"
+    if failure == "manual-edit":
+        edited = client.post(f"{path}/edits", headers=HEADERS, json={
+            "request_id": _rid(), "base_revision": snap["revision"], "operation": "brush",
+            "points": [[30, 20], [36, 20]], "radius": 1,
+        })
+        assert edited.is_success, edited.text
+        snap = edited.json()
+    else:
+        def fail(*args, **kwargs):
+            raise RuntimeError("SAM unavailable")
+        monkeypatch.setattr(client.app.state.application.backend, "encode", fail)
+    attempted = client.post(f"{path}/lock-roi", headers=HEADERS, json={
+        "request_id": _rid(), "base_revision": snap["revision"], "class_id": "scratch", "roi_xyxy": [10, 8, 38, 36],
+    })
+    assert not attempted.is_success
+    current = client.app.state.application.snapshot(sid)
+    assert current["selected_candidate_id"] == snap["selected_candidate_id"]
+    assert current["assets"]["mask"]
+
+
+def test_annotation_handoff_requires_label_before_sam_when_multiple_labels(client: TestClient, dataset: Path):
+    task = _rid()
+    annotation = {"imagePath": "part.png", "imageWidth": 50, "imageHeight": 40, "shapes": [
+        {"label": "刮傷", "shape_type": "rectangle", "points": [[18, 14], [32, 28]]},
+        {"label": "dent", "shape_type": "rectangle", "points": [[3, 3], [8, 8]]},
+    ]}
+    metadata = json.dumps({"task_id": task, "name": "part.png", "annotation": annotation}).encode()
+    upload = len(metadata).to_bytes(4, "big") + metadata + (dataset / "part.png").read_bytes()
+    opened = client.post("/v1/assets/annotation-handoff", headers={**HEADERS, "content-type": "application/octet-stream"}, content=upload)
+    assert opened.is_success, opened.text
+    data = opened.json()
+    assert set(data["choose_label"]) == {"刮傷", "dent"}
+    snap = data["snapshot"]
+    sid = snap["protocol_session_id"]
+    response = client.post(f"/v1/sessions/{sid}/lock-roi", headers=HEADERS, json={
+        "request_id": _rid(), "base_revision": snap["revision"], "class_id": data["item"]["class_id"],
+        "roi_xyxy": [10, 8, 38, 36],
+    })
+    assert response.status_code == 400, response.text
+    assert "先選擇" in response.json()["message"]
+    manual = client.post(f"/v1/sessions/{sid}/manual-empty", headers=HEADERS, json={
+        "request_id": _rid(), "base_revision": snap["revision"], "roi_xyxy": [10, 8, 38, 36],
+    })
+    assert manual.status_code == 400, manual.text
+    assert "先選擇" in manual.json()["message"]
+    imported = client.post("/v1/labelme/import", headers=HEADERS, json={
+        "request_id": _rid(), "session_id": sid, "base_revision": snap["revision"],
+        "use_sidecar": True, "preserve_label": True, "selected_label": "刮傷",
+    })
+    assert imported.is_success, imported.text
+    snap = imported.json()["snapshot"]
+    response = client.post(f"/v1/sessions/{sid}/lock-roi", headers=HEADERS, json={
+        "request_id": _rid(), "base_revision": snap["revision"], "class_id": "刮傷",
+        "roi_xyxy": [10, 8, 38, 36],
+    })
+    assert response.is_success, response.text
+    assert response.json()["controls"]["refine"]

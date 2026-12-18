@@ -320,6 +320,16 @@ class AnnotationController:
         self.state = WorkflowState.LOCAL_EDITING
         return c
 
+    def apply_repair(self, **kwargs: Any) -> Candidate:
+        if self.state not in (
+            WorkflowState.PROPOSAL_READY, WorkflowState.REFINED_READY,
+            WorkflowState.LOCAL_EDITING, WorkflowState.MANUAL_EMPTY,
+        ):
+            raise InvalidTransition("目前的狀態無法套用修補。")
+        candidate = self.session.apply_repair(**kwargs)
+        self.state = WorkflowState.LOCAL_EDITING
+        return candidate
+
     def extend_edit_bottom(self, bottom_y_exclusive: int) -> Candidate:
         if not self.controls["extend_edit_bottom"]:
             raise InvalidTransition("work-crop bottom cannot be extended in the current state")

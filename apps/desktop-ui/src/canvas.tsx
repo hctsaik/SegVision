@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { CutoutPreview } from "./CutoutPreview";
+import { CutoutPreview, type CutoutOptions } from "./CutoutPreview";
 import { EditCropHandles } from "./EditCropHandles";
 import {
   cssToImage,
@@ -13,7 +13,8 @@ import {
   type Rect,
   type Viewport,
 } from "./coordinates";
-import { regionBadge, type ComputePhase } from "./region";
+import { paintPixels, readMask } from "./previewPixels";
+import { lockComponent, regionBadge, type ComputePhase } from "./region";
 import { BRUSH_RADII, useViewStore, type Tool } from "./store";
 import "./canvas-interaction.css";
 
@@ -276,22 +277,24 @@ export function AnnotationCanvas(props: {
   cropEdgeRiskUrl?: string | null;
   computePhase?: ComputePhase;
   statusText?: string;
+  handoffImportState?: "untouched" | "edited";
   onRoi: (rect: [number, number, number, number]) => void;
   onExpandRoi?: () => void;
   onExtendEditEdge?: (edge: EditCropEdge, coordinate: number) => Promise<Rect | null>;
   onPoint: (x: number, y: number, label: number) => void;
   onStroke: (points: number[][], erase: boolean, editRegion?: Rect | null) => void;
   onLockRegion?: (x: number, y: number) => void;
-  onReturnToSam?: () => void;
+  readOnly?: boolean;
+  onUndoStep?: () => void;
+  onRedoStep?: () => void;
+  onEditRegionChange?: (rect: Rect | null) => void;
+  onImageSizeChange?: (size: ImageSize | null) => void;
+  extensionRef?: React.MutableRefObject<((edge: EditCropEdge, coordinate: number) => Promise<void>) | null>;
   promptMoveMode?: boolean;
   onPromptMove?: (pointId: string, x: number, y: number) => void;
   onPromptMoveDone?: () => void;
   onAssetError?: (message: string) => void;
-  cutoutPreview?: {
-    title: string;
-    onClose: () => void;
-    onSelectCandidate: (candidateId: string) => Promise<boolean>;
-  };
+  cutoutPreview?: CutoutOptions;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayRef = useRef<HTMLCanvasElement | null>(null);
@@ -305,8 +308,12 @@ export function AnnotationCanvas(props: {
   const stroke = useRef<number[][]>([]);
   const activePointerId = useRef<number | null>(null);
   const imageSizeRef = useRef<ImageSize | null>(null);
-  const loadedGeometry = useRef<{ sessionId: string | undefined; crop: string } | null>(null);
+  const loadedGeometry = useRef<{
+    sessionId: string | undefined; imageId: string | undefined; crop: string; roi: string; size: ImageSize;
+  } | null>(null);
   const [image, setImage] = useState<HTMLImageElement | null>(null);
+  const overrideMask = useMaskImage(props.cutoutPreview?.maskUrl, props.onAssetError, "無法載入比較遮罩。");
+  const difference = useMaskImage(props.cutoutPreview?.differenceUrl, props.onAssetError, "無法載入差異像素。");
   const mask = useMaskImage(props.maskUrl, props.onAssetError, "無法載入遮罩。");
   const lockedForeground = useMaskImage(props.lockedForegroundUrl, props.onAssetError, "無法載入鎖定區塊。");
   const lockedBackground = useMaskImage(props.lockedBackgroundUrl, props.onAssetError, "無法載入鎖定背景區塊。");
@@ -323,7 +330,10 @@ export function AnnotationCanvas(props: {
   const [draftStroke, setDraftStroke] = useState<number[][]>([]);
   const [maskVisible, setMaskVisible] = useState(true);
   const [boxTip, setBoxTip] = useState<string | null>(null);
-  const [pendingLock, setPendingLock] = useState<{ x: number; y: number } | null>(null);
+  const [lockHint, setLockHint] = useState<string | null>(null);
+  const [lockPreview, setPendingLock] = useState<{
+    x: number; y: number; area: number; overlay: HTMLCanvasElement; key: string;
+  } | null>(null);
   const snapshot = useViewStore((s) => s.snapshot);
   const viewport = useViewStore((s) => s.viewport);
   const viewSize = useViewStore((s) => s.viewSize);
@@ -340,7 +350,7 @@ export function AnnotationCanvas(props: {
   const userRoi = snapshot?.user_roi_full;
   const workCrop = snapshot?.crop_rect_full;
   const editableCrop = workCrop?.length === 4 ? workCrop as Rect : null;
-  const canExtendCrop = Boolean(props.onExtendEditEdge && snapshot?.controls.extend_edit_edge && editableCrop && imageSize && (
+  const canExtendCrop = Boolean(!props.readOnly && props.onExtendEditEdge && snapshot?.controls.extend_edit_edge && editableCrop && imageSize && (
     editableCrop[0] > 0 || editableCrop[1] > 0 || editableCrop[2] < imageSize.width || editableCrop[3] < imageSize.height
   ));
   const hasPaddedCrop = Boolean(
@@ -350,15 +360,44 @@ export function AnnotationCanvas(props: {
   imageSizeRef.current = imageSize;
 
   useEffect(() => {
-    if (tool !== "lock-region") setPendingLock(null);
-    else setMaskVisible(true);
+    if (tool === "lock-region") setMaskVisible(true);
     if (boxGesture.current && boxGesture.current.tool !== tool) {
       boxGesture.current = null;
       setBoxDraft(null);
     }
   }, [tool]);
 
-  useEffect(() => setPendingLock(null), [snapshot?.protocol_session_id, snapshot?.revision, snapshot?.selected_candidate_id]);
+  const lockKey = JSON.stringify([snapshot?.protocol_session_id, snapshot?.revision, snapshot?.selected_candidate_id,
+    snapshot?.assets.mask, snapshot?.assets.locked_foreground, snapshot?.assets.locked_background, workCrop, props.readOnly]);
+  const pendingLock = lockPreview?.key === lockKey && snapshot?.controls.lock_region ? lockPreview : null;
+  useEffect(() => {
+    setPendingLock(null);
+    setLockHint(null);
+  }, [lockKey, tool]);
+  useEffect(() => props.onEditRegionChange?.(editRegion), [editRegion, props.onEditRegionChange]);
+  useEffect(() => props.onImageSizeChange?.(imageSize), [imageSize, props.onImageSizeChange]);
+
+  function previewLock(point: ImagePoint) {
+    setPendingLock(null);
+    setLockHint(null);
+    if (!mask || !editableCrop || !snapshot?.controls.lock_region) {
+      setLockHint("請等目前遮罩載入後再點選。");
+      return;
+    }
+    const [x0, y0, x1, y1] = editableCrop;
+    try {
+      if (mask.naturalWidth !== x1-x0 || mask.naturalHeight !== y1-y0) throw new Error("Invalid crop");
+      const region = lockComponent(readMask(mask), x1-x0, y1-y0, point.x-x0, point.y-y0);
+      if (!region) {
+        setLockHint("請點選遮罩內要保護的區塊");
+        return;
+      }
+      const overlay = paintPixels(region.pixels, x1-x0, y1-y0, [[0, 181, 161, 173]]);
+      setPendingLock({...point, key: lockKey, area: region.area, overlay});
+    } catch {
+      setLockHint("無法預覽區塊，請重新載入遮罩。");
+    }
+  }
 
   useEffect(() => {
     // A pending corner belongs to one image/session and must never leak into
@@ -387,9 +426,17 @@ export function AnnotationCanvas(props: {
     const current = useViewStore.getState().snapshot;
     const roi = current?.user_roi_full;
     const crop = current?.crop_rect_full;
-    const geometry = { sessionId: current?.protocol_session_id, crop: crop?.join(",") ?? "" };
+    const geometry = {
+      sessionId: current?.protocol_session_id, imageId: current?.image_id,
+      crop: crop?.join(",") ?? "", roi: roi?.join(",") ?? "", size,
+    };
     const previous = loadedGeometry.current;
     loadedGeometry.current = geometry;
+    // Snapshots mint new source URLs even when only the mask changed. A late
+    // source load must not reframe an operator's zoom or pan between clicks.
+    if (previous && previous.sessionId === geometry.sessionId && previous.imageId === geometry.imageId &&
+        previous.crop === geometry.crop && previous.roi === geometry.roi &&
+        previous.size.width === size.width && previous.size.height === size.height) return;
     const manualExtension = current?.history?.operations.some(({ kind, status }) =>
       status === "current" && (kind === "extend_edit_edge" || kind === "extend_edit_bottom"),
     );
@@ -463,7 +510,9 @@ export function AnnotationCanvas(props: {
       const sizeChanged = prev.width !== cssW || prev.height !== cssH;
       state.setViewMetrics({ width: cssW, height: cssH }, dpr);
       if (!sizeChanged) return;
-      const img = imageSizeRef.current;
+      const loaded = loadedGeometry.current;
+      const img = imageSizeRef.current ??
+        (loaded && loaded.sessionId === state.snapshot?.protocol_session_id ? loaded.size : null);
       if (!img) return;
       if (state.viewIntent === "fit") {
         state.fitImage(img.width, img.height);
@@ -613,6 +662,12 @@ export function AnnotationCanvas(props: {
         false,
       );
     }
+    if (tool === "lock-region" && pendingLock && workCrop) {
+      const origin = imageToCss(workCrop[0], workCrop[1], viewport);
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(pendingLock.overlay, origin.x, origin.y,
+        pendingLock.overlay.width * viewport.zoom, pendingLock.overlay.height * viewport.zoom);
+    }
     if (editRegion && !(tool === "edit-region" && boxDraft)) {
       strokeRect(ctx, editRegion, viewport, "#149447", true);
     }
@@ -638,7 +693,7 @@ export function AnnotationCanvas(props: {
         tool === "erase" ? "rgba(198, 40, 40, 0.7)" : "rgba(47, 111, 237, 0.7)",
       );
     }
-  }, [boxDraft, brushRadius, draftStroke, editRegion, hasPaddedCrop, selectedPromptId, snapshot, tool, userRoi, viewport, viewSize, workCrop]);
+  }, [pendingLock, boxDraft, brushRadius, draftStroke, editRegion, hasPaddedCrop, selectedPromptId, snapshot, tool, userRoi, viewport, viewSize, workCrop]);
 
   useEffect(() => {
     const mini = minimapRef.current;
@@ -690,6 +745,7 @@ export function AnnotationCanvas(props: {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return;
       if (event.key === "Alt") setAltHeld(true);
       const target = event.target;
       if (
@@ -718,7 +774,7 @@ export function AnnotationCanvas(props: {
         if (!event.repeat) togglePanTool();
         return;
       }
-      if (event.key.toLowerCase() === "e" && useViewStore.getState().snapshot?.controls.local_edit) {
+      if (!props.readOnly && event.key.toLowerCase() === "e" && useViewStore.getState().snapshot?.controls.local_edit) {
         event.preventDefault();
         setTool("erase");
         return;
@@ -745,7 +801,7 @@ export function AnnotationCanvas(props: {
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, [actualSize, fitImage, frameRoi, setTool, setViewport]);
+  }, [actualSize, fitImage, frameRoi, props.readOnly, setTool, setViewport]);
 
   function togglePanTool() {
     const current = useViewStore.getState().tool;
@@ -881,10 +937,16 @@ export function AnnotationCanvas(props: {
     (candidate) => candidate.candidate_id === snapshot.selected_candidate_id,
   );
   const promptPoints = snapshot?.prompt_points ?? selectedCandidate?.prompt_points ?? [];
-  const samToolReason = snapshot?.controls.refine
+  const manual = selectedCandidate?.source === "manual_edit" || selectedCandidate?.source === "manual_empty";
+  const canRefine = !props.readOnly && Boolean(snapshot?.controls.refine && selectedCandidate?.capabilities.can_refine);
+  const samToolReason = props.readOnly || canRefine
     ? null
-    : selectedCandidate?.source === "manual_edit" || selectedCandidate?.source === "manual_empty"
-      ? "SAM 點選已暫停：你已進入手動畫筆模式。按「復原」回到 SAM 結果後，就能繼續加點或排除。"
+    : props.handoffImportState === "untouched"
+      ? "請先框選要交給 SAM 處理的範圍，再使用補選或排除。"
+    : props.handoffImportState === "edited"
+      ? "目前遮罩已有手動修改；請先儲存並返回，不能用 SAM 覆蓋手動編輯。"
+    : manual
+      ? "這個遮罩沒有可用的 SAM 狀態，無法補選或排除。可用畫筆或擦除繼續修補。"
       : selectedCandidate
         ? "目前選項不支援 SAM 加點；可改選 SAM 選項，或使用畫筆修補。"
         : "請先選擇一個 SAM 選項，才能使用補選或排除。";
@@ -929,15 +991,15 @@ export function AnnotationCanvas(props: {
       id: "point",
       label: "＋ 補選",
       testid: "tool-point",
-      enabled: Boolean(snapshot?.controls.refine),
-      title: "可在畫筆修正後繼續補選；已手動畫改的像素會保留",
+      enabled: canRefine,
+      title: samToolReason ?? "點選要加入前景的位置",
     },
     {
       id: "point-remove",
       label: "－ 排除",
       testid: "tool-point-remove",
-      enabled: Boolean(snapshot?.controls.refine),
-      title: "可在畫筆修正後繼續排除；已手動畫改的像素會保留",
+      enabled: canRefine,
+      title: samToolReason ?? "點選要排除的背景位置",
     },
     {
       id: "prompt-select",
@@ -951,18 +1013,14 @@ export function AnnotationCanvas(props: {
       label: "畫筆",
       testid: "tool-brush",
       enabled: Boolean(snapshot?.controls.local_edit || editRegion),
-      title: editRegion
-        ? "在編輯範圍內修補；完成後仍可切回 SAM 補選或排除"
-        : "修補後仍可切回 SAM 補選或排除",
+      title: editRegion ? "在編輯範圍內畫入前景" : "畫入前景",
     },
     {
       id: "erase",
       label: "擦除",
       testid: "tool-erase",
       enabled: Boolean(snapshot?.controls.local_edit || editRegion),
-      title: editRegion
-        ? "在編輯範圍內擦除；完成後仍可切回 SAM 補選或排除"
-        : "擦除後仍可切回 SAM 補選或排除",
+      title: editRegion ? "在編輯範圍內擦除前景" : "擦除前景",
     },
     {
       id: "lock-region",
@@ -1011,7 +1069,7 @@ export function AnnotationCanvas(props: {
   }
 
   async function applyCropExtension(edge: EditCropEdge, coordinate: number) {
-    if (!editableCrop || !props.onExtendEditEdge) return;
+    if (!canExtendCrop || !editableCrop || !props.onExtendEditEdge) return;
     const expanded = await props.onExtendEditEdge(edge, coordinate);
     if (!expanded) return;
     // Clip the brush to the newly exposed strip to protect the old mask at the seam.
@@ -1020,7 +1078,15 @@ export function AnnotationCanvas(props: {
     setTwoPointFirst({ x: strip[0], y: strip[1] });
     setTwoPointOpposite({ x: strip[2] - 1, y: strip[3] - 1 });
     fitWorkCropIfClipped(expanded);
+    setTool("brush");
   }
+
+  useEffect(() => {
+    const ref = props.extensionRef;
+    if (!ref) return;
+    ref.current = canExtendCrop ? applyCropExtension : null;
+    return () => { ref.current = null; };
+  });
 
   return (
     <div className="viewer">
@@ -1101,7 +1167,7 @@ export function AnnotationCanvas(props: {
               onClick={props.onExpandRoi}
               disabled={!hasRoi || !snapshot?.controls.roi}
             >
-              擴大框
+              擴大框<span aria-hidden="true"> · 重算</span>
             </button>
           )}
           {props.onExtendEditEdge && (
@@ -1114,7 +1180,7 @@ export function AnnotationCanvas(props: {
               onClick={beginCropExtension}
               disabled={!canExtendCrop}
             >
-              延伸工作框
+              延伸工作框<span aria-hidden="true"> · 保留</span>
             </button>
           )}
           <button
@@ -1152,7 +1218,7 @@ export function AnnotationCanvas(props: {
               type="button"
               data-testid={item.testid}
               className={tool === item.id ? "tool-chip active" : "tool-chip"}
-              disabled={!item.enabled}
+              disabled={!item.enabled || (props.readOnly && item.id !== "pan")}
               title={item.title}
               aria-pressed={tool === item.id}
               aria-keyshortcuts={item.id === "pan" ? "H" : undefined}
@@ -1182,14 +1248,14 @@ export function AnnotationCanvas(props: {
         {samToolReason && snapshot?.candidates.length && tool !== "lock-region" && tool !== "extend-edit-edge" ? (
           <div className="viewer-tool-note" data-testid="sam-tool-reason">
             <span>{samToolReason}</span>
-            {selectedCandidate?.source === "manual_edit" || selectedCandidate?.source === "manual_empty" ? (
+            {!props.handoffImportState && manual && props.onUndoStep ? (
               <button
                 type="button"
                 className="btn"
-                data-testid="return-to-sam"
-                onClick={() => props.onReturnToSam?.()}
+                data-testid="undo-manual-step"
+                onClick={props.onUndoStep}
               >
-                回到 SAM 結果
+                復原上一步
               </button>
             ) : null}
           </div>
@@ -1232,7 +1298,8 @@ export function AnnotationCanvas(props: {
             className="lock-preview"
             data-testid="lock-preview"
           >
-            <span role="status">{pendingLock ? "確認保留剛才點選的區塊？" : "點要保護的粉紅區塊，再按「確認鎖定」。"}</span>
+            <span role="status">{pendingLock ? `青綠色區塊共 ${pendingLock.area} 像素，確認鎖定？` :
+              lockHint ?? "點要保護的粉紅區塊，再按「確認鎖定」。"}</span>
             {pendingLock ? (
               <>
                 <button
@@ -1240,7 +1307,9 @@ export function AnnotationCanvas(props: {
                   className="btn accept"
                   data-testid="confirm-lock-region"
                   onClick={() => {
-                    props.onLockRegion?.(pendingLock.x, pendingLock.y);
+                    if (!props.readOnly && snapshot === useViewStore.getState().snapshot) {
+                      props.onLockRegion?.(pendingLock.x, pendingLock.y);
+                    }
                     setPendingLock(null);
                   }}
                 >
@@ -1265,7 +1334,6 @@ export function AnnotationCanvas(props: {
         ) : null}
         {tool === "extend-edit-edge" && canExtendCrop && editableCrop && imageSize ? (
           <>
-            <div className="two-point-box-note" role="status">向外拖一邊，放開後用畫筆補新增的部分。</div>
             <EditCropHandles
               key={`${snapshot?.protocol_session_id}:${snapshot?.revision}`}
               crop={editableCrop}
@@ -1325,7 +1393,7 @@ export function AnnotationCanvas(props: {
               setPanning(true);
               return;
             }
-            if (tool === "extend-edit-edge") return;
+            if (props.readOnly || tool === "extend-edit-edge") return;
             const img = pointForEvent(e);
             if (!img) return;
             if (tool === "roi" || tool === "edit-region") {
@@ -1365,7 +1433,7 @@ export function AnnotationCanvas(props: {
               return;
             }
             if (tool === "lock-region") {
-              setPendingLock({ x: img.x, y: img.y });
+              previewLock(img);
               return;
             }
             capturePointer(e);
@@ -1579,14 +1647,21 @@ export function AnnotationCanvas(props: {
       {props.cutoutPreview ? (
         <CutoutPreview
           {...props.cutoutPreview}
-          candidates={snapshot?.candidates ?? []}
+          candidates={props.cutoutPreview.maskUrl !== undefined ? [] : snapshot?.candidates ?? []}
+          revision={snapshot?.revision ?? 0}
+          difference={difference}
+          readOnly={props.readOnly || props.cutoutPreview.readOnly || props.cutoutPreview.maskUrl !== undefined}
+          onStroke={snapshot?.controls.local_edit && selectedCandidate?.capabilities.can_local_edit ? props.onStroke : undefined}
+          editRegion={editRegion}
+          onUndoStep={props.onUndoStep}
+          onRedoStep={props.onRedoStep}
           selectedCandidateId={snapshot?.selected_candidate_id ?? null}
           image={image}
-          mask={(snapshot?.assets.locked_foreground && !lockedForeground) ||
+          mask={props.cutoutPreview.maskUrl !== undefined ? overrideMask : (snapshot?.assets.locked_foreground && !lockedForeground) ||
             (snapshot?.assets.locked_background && !lockedBackground) ? null : mask}
           crop={workCrop?.length === 4 ? workCrop as Rect : null}
-          lockedForeground={lockedForeground}
-          lockedBackground={lockedBackground}
+          lockedForeground={props.cutoutPreview.maskUrl !== undefined ? null : lockedForeground}
+          lockedBackground={props.cutoutPreview.maskUrl !== undefined ? null : lockedBackground}
         />
       ) : null}
     </div>

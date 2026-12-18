@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { EDIT_CROP_EDGES, editCropStrip, imageToCss, type EditCropEdge, type Rect, type Viewport, type ViewSize } from "./coordinates";
 
 const LABELS: Record<EditCropEdge, string> = { left: "左", top: "上", right: "右", bottom: "下" };
@@ -26,6 +26,21 @@ export function EditCropHandles({ crop, imageSize, viewport, viewSize, onApply, 
     ? editCropStrip(crop, draft.edge, draft.coordinate)
     : null;
 
+  useEffect(() => {
+    // Pointer capture does not move keyboard focus. Escape must work even if the
+    // toolbar or canvas still has focus when a drag is in progress.
+    const cancel = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing || submitting.current || document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return;
+      event.preventDefault();
+      event.stopPropagation();
+      drag.current = null;
+      setDraft(null);
+      onCancel();
+    };
+    window.addEventListener("keydown", cancel, true);
+    return () => window.removeEventListener("keydown", cancel, true);
+  }, [onCancel]);
+
   async function apply(edge: EditCropEdge, coordinate: number, original: number) {
     if (submitting.current || coordinate === original) return;
     submitting.current = true;
@@ -41,6 +56,10 @@ export function EditCropHandles({ crop, imageSize, viewport, viewSize, onApply, 
 
   return (
     <>
+      <div className="two-point-box-note" role="status">
+        {draft ? `向${LABELS[draft.edge]}增加 ${Math.abs(draft.coordinate - crop[EDIT_CROP_EDGES.indexOf(draft.edge)])} px，邊界 ${draft.coordinate}。` : "向外拖曳藍框任一邊。"}
+        放開保留遮罩，改用畫筆補新增範圍，SAM 加點將停用。Esc 取消。
+      </div>
       {preview ? (
         <div className="edit-crop-preview" data-edge={draft?.edge} aria-hidden="true" style={{
           left: imageToCss(preview[0], preview[1], viewport).x,
@@ -102,6 +121,11 @@ export function EditCropHandles({ crop, imageSize, viewport, viewSize, onApply, 
               const coordinate = coordinateAt(event, active);
               setDraft(coordinate === original ? null : { edge, coordinate });
               void apply(edge, coordinate, original);
+            }}
+            onPointerCancel={(event) => {
+              if (drag.current?.pointerId !== event.pointerId) return;
+              drag.current = null;
+              setDraft(null);
             }}
             onLostPointerCapture={() => {
               if (drag.current?.edge !== edge) return;

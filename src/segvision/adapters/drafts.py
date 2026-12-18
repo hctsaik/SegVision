@@ -13,9 +13,10 @@ import os
 import re
 import stat
 import uuid
+from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
 from PIL import Image
@@ -45,7 +46,7 @@ def _is_link_or_reparse(path: Path) -> bool:
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
 
 
-def _draft_id(value: str) -> str:
+def _draft_id(value: object) -> str:
     if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{32}", value) is None:
         raise PersistenceError("invalid draft identity")
     return value
@@ -242,6 +243,15 @@ class DraftStore:
             raise PersistenceError("draft dataset identity does not match")
         if item_id is not None and record.get("item_id") != item_id:
             raise PersistenceError("draft item identity does not match")
+        if "revision_source" in record:
+            source = record["revision_source"]
+            if (not isinstance(source, dict) or set(source) != {"kind", "version", "sha256", "identity"}
+                    or source["kind"] not in ("accepted", "needs_review", "prediction")
+                    or not isinstance(source["version"], str) or not source["version"].strip()
+                    or len(source["version"]) > 128
+                    or any(not isinstance(source[k], str) or not re.fullmatch(r"[a-f0-9]{64}", source[k])
+                           for k in ("sha256", "identity"))):
+                raise PersistenceError("revision draft source is invalid")
         fingerprint = record.get("source_sha256")
         if not isinstance(fingerprint, str) or re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None:
             raise PersistenceError("draft source fingerprint is invalid")
@@ -278,7 +288,10 @@ class DraftStore:
         for sidecar in sorted(item_dir.glob("*.json"), key=lambda p: p.lstat().st_mtime_ns, reverse=True):
             try:
                 record = self._validate(sidecar, dataset_id=dataset_id, item_id=item_id)
-                records.append({"draft_id": record["draft_id"], "valid": True, "revision": record.get("revision")})
+                records.append({
+                    "draft_id": record["draft_id"], "valid": True, "revision": record.get("revision"),
+                    **({"revision_draft": True} if record.get("revision_source") else {}),
+                })
             except PersistenceError as exc:
                 records.append({"draft_id": sidecar.stem, "valid": False, "error": str(exc)})
         return records

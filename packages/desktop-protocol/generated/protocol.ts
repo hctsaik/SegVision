@@ -42,7 +42,11 @@ export const OPERATIONS = [
   "labels.reclassify",
   "updates.info",
   "updates.verify",
-  "assets.get"
+  "assets.get",
+  "sessions.repair_preview",
+  "sessions.repair_apply",
+  "sessions.compare_masks",
+  "sessions.revision_draft"
 ] as const;
 export type OperationName = (typeof OPERATIONS)[number];
 export const ERROR_CODES = [
@@ -115,5 +119,9 @@ export const ROUTES: Record<OperationName, { method: string; path: string }> = {
   "labels.reclassify": { method: "POST", path: "/v1/sessions/{session_id}/reclassify" },
   "updates.info": { method: "GET", path: "/v1/updates/info" },
   "updates.verify": { method: "POST", path: "/v1/updates/verify" },
-  "assets.get": { method: "GET", path: "/v1/assets/{token}" }
+  "assets.get": { method: "GET", path: "/v1/assets/{token}" },
+  "sessions.repair_preview": { method: "POST", path: "/v1/sessions/{session_id}/repair-preview" },
+  "sessions.repair_apply": { method: "POST", path: "/v1/sessions/{session_id}/repair-apply" },
+  "sessions.compare_masks": { method: "POST", path: "/v1/sessions/{session_id}/compare-masks" },
+  "sessions.revision_draft": { method: "POST", path: "/v1/sessions/{session_id}/revision-draft" }
 };

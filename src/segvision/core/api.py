@@ -7,6 +7,7 @@ import re
 import time
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
+from copy import copy
 from typing import Any
 
 import numpy as np
@@ -126,6 +127,8 @@ class AnnotationSession:
             raise InvalidImage("image_id and class_id must be non-empty strings")
         self.engine = engine
         self.session_id = uuid.uuid4().hex
+        self._draft_lineage_id = self.session_id
+        self._draft_encoded_states: tuple[EncodedState, ...] = ()
         self.image_id, self.class_id = image_id, class_id
         copied = np.array(image, copy=True, order="C")
         copied.setflags(write=False)
@@ -139,6 +142,7 @@ class AnnotationSession:
         self.policy = engine.policy
         self.revision = 1
         self._encoded: EncodedState | None = None
+        self._retired_encoding: EncodedState | None = None
         self._encoded_fingerprint: str | None = None
         self._candidates: dict[str, Candidate] = {}
         # Keep an immutable candidate history for provenance even after a
@@ -248,6 +252,38 @@ class AnnotationSession:
         value = self._compose(self._working_mask)
         value.setflags(write=False)
         return value
+
+    def full_image_mask(self) -> np.ndarray | None:
+        """Read the exact accepted pixels without recording an acceptance."""
+        active = self.selected_candidate
+        if active is None:
+            return None
+        full = reconstruct_full_mask(active.mask, self.context)
+        full[self._locked_foreground] = True
+        full[self._locked_background] = False
+        return full
+
+    def reference_masks(self) -> dict[str, np.ndarray]:
+        """Return only other current proposal cards, in source coordinates."""
+        active = self.selected_candidate
+        if active is None:
+            return {}
+        x0, y0, x1, y1 = self.context.crop_rect_full
+        references: dict[str, np.ndarray] = {}
+        shown = list(self.candidates[:3])
+        if not any(c.candidate_id == active.candidate_id for c in shown):
+            shown = [*shown[:2], active]
+        for candidate in shown:
+            if (candidate.candidate_id == active.candidate_id or candidate.revision != self.revision
+                    or candidate.session_id != self.session_id or candidate.mask.shape != self.context.shape):
+                continue
+            # Match the lock layers shown in both preview panes, even inside the crop.
+            full = np.zeros_like(self._locked_foreground)
+            full[y0:y1, x0:x1] = candidate.mask
+            full[self._locked_foreground] = True
+            full[self._locked_background] = False
+            references[candidate.candidate_id] = full
+        return references
 
     @property
     def current_proposal(self) -> ProposalSet | None:
@@ -578,16 +614,18 @@ class AnnotationSession:
             raise StaleRevision(candidate_id)
         same_candidate = candidate_id == self._current_id
         self._current_id = candidate_id
-        if c.source in (
+        if c.source == CandidateSource.CV_DIRECT:
+            self._working_mask = c.mask.copy()
+            self._model_mask = None
+        elif not same_candidate and not self._manual_mode and c.source in (
             CandidateSource.SAM_BOX,
             CandidateSource.SAM_SAFE_GRID,
             CandidateSource.SAM_CV,
         ):
             self._working_mask = np.array(c.mask, copy=True)
             self._model_mask = np.array(c.mask, copy=True)
-            if not same_candidate:
-                self._manual_override_mask = np.zeros(self.context.shape, dtype=np.bool_)
-                self._manual_override_values = np.zeros(self.context.shape, dtype=np.bool_)
+            self._manual_override_mask = np.zeros(self.context.shape, dtype=np.bool_)
+            self._manual_override_values = np.zeros(self.context.shape, dtype=np.bool_)
             self._pass_base_candidate_id = c.candidate_id
             self._human_points.clear()
         self._record("candidate_selected", candidate_id=candidate_id)
@@ -603,6 +641,8 @@ class AnnotationSession:
         x, y = validate_point(point, self.context)
         if label not in (0, 1):
             raise InvalidPoint("label must be 0 or 1")
+        if any(p.x == x and p.y == y and p.label != label for p in self._human_points):
+            raise AcceptValidationError("POINT_CONSTRAINT_CONFLICT: opposite prompt already exists at this pixel")
         self._point_counter += 1
         return PromptPoint(x, y, label, f"point-{self._point_counter}")
 
@@ -654,6 +694,18 @@ class AnnotationSession:
     def _raw_with_mask(raw: RawMask, mask: np.ndarray) -> RawMask:
         return RawMask(mask, raw.quality, raw.stability, raw.native_index, raw.mask_state)
 
+    def _decode_current(self, prompt: PromptBundle) -> Sequence[RawMask]:
+        # Manual edits and selection changes can retain the same ROI revision.
+        # Check the proposal object as well, including after an undo/redo.
+        encoded, proposal, selected = self._encoded, self._proposal, self._current_id
+        if encoded is None or encoded.revision != self.revision or self._closed:
+            raise StaleRevision("encoded state unavailable")
+        raws = self.engine.backend.decode(encoded, prompt, multimask_count=1)
+        if (self._closed or self._encoded is not encoded or self._proposal is not proposal
+                or self._current_id != selected or self.revision != encoded.revision):
+            raise StaleRevision("annotation changed during prompt decoding")
+        return raws
+
     def refine(self, candidate_id: str, point: Sequence[object], label: int = 1) -> Candidate:
         c = self._candidate(candidate_id)
         model_source = self._sam_source_for(c)
@@ -661,11 +713,9 @@ class AnnotationSession:
             raise UnsupportedOperation("candidate cannot refine")
         if self._encoded is None:
             raise StaleRevision("encoded state unavailable")
-        if not self._human_points:
-            self._pass_base_candidate_id = c.candidate_id
         p = self._validate_human_point(point, label)
         self._record("refine_started", candidate_id=candidate_id, label=label)
-        self._human_points.append(p)
+        pending_points = [*self._human_points, p]
         prompt_points = tuple(
             PromptPoint(
                 q.x - self.context.crop_rect_full[0],
@@ -673,18 +723,13 @@ class AnnotationSession:
                 q.label,
                 q.point_id,
             )
-            for q in self._human_points
+            for q in pending_points
         )
         prompt = PromptBundle(
             full_to_crop_box(self.context.user_roi_full, self.context), prompt_points, c._mask_state
         )
-        try:
-            raws = self.engine.backend.decode(self._encoded, prompt, multimask_count=1)
-        except Exception:
-            self._human_points.pop()
-            raise
+        raws = self._decode_current(prompt)
         if not raws:
-            self._human_points.pop()
             raise UnsupportedOperation("backend returned no refinement mask")
         raw = raws[0]
         override_mask = self._manual_override_mask.copy()
@@ -694,7 +739,7 @@ class AnnotationSession:
         # A new prompt wins at its exact pixel. Other locally edited pixels
         # remain explicit overrides over the decoded mask.
         override_mask[point_y, point_x] = False
-        validation_points = self._points_without_overrides(self._human_points, override_mask)
+        validation_points = self._points_without_overrides(pending_points, override_mask)
         new, reason = self._make_candidate(
             self._raw_with_mask(
                 raw,
@@ -707,14 +752,16 @@ class AnnotationSession:
             model_source,
             parent=c,
             prompt_kind="box+human_points",
-            points=self._human_points,
+            points=pending_points,
             validation_points=validation_points,
         )
         if new is None:
-            self._human_points.pop()
             reason_code = str((reason or {}).get("reason", "REFINEMENT_REJECTED"))
             raise AcceptValidationError(f"refinement rejected: {reason_code}")
-        self._snapshot(points=list(self._human_points[:-1]))
+        self._snapshot()
+        if not self._human_points:
+            self._pass_base_candidate_id = c.candidate_id
+        self._human_points = pending_points
         self._manual_override_mask = override_mask
         self._manual_override_values = override_values
         self._working_mask = np.array(raw.mask, copy=True)
@@ -839,10 +886,10 @@ class AnnotationSession:
                 raise UnsupportedOperation("candidate cannot be locally edited")
             mask = self._compose(self._working_mask) if self._working_mask is not None else current.mask
             parent = current
-        self._snapshot()
         edit_clip = validate_roi(clip_rect, self.context.shape) if clip_rect is not None else None
         x0, y0, x1, y1 = self.context.crop_rect_full
         if operation == "merge":
+            self._snapshot()
             # Flatten all protected foreground decisions into the active
             # editable layer.  Keep locked background as a separate guard so
             # later brush strokes cannot paint over explicit exclusions.
@@ -865,12 +912,84 @@ class AnnotationSession:
             newmask = shrink(mask)
         elif operation in ("fill", "fill_holes"):
             newmask = fill_holes(mask)
-        override_mask = self._manual_override_mask.copy()
-        override_values = self._manual_override_values.copy()
         if operation in ("brush", "erase"):
             touched = brush(np.zeros_like(mask), list(points), radius, True, edit_clip)
         else:
             touched = np.logical_xor(mask, newmask)
+        if operation != "merge":
+            self._snapshot()
+        return self._publish_local_edit(
+            parent, newmask, touched, operation, {
+                "points": [list(p) for p in points],
+                "radius": radius,
+                **({"clip_rect": list(edit_clip)} if edit_clip is not None else {}),
+                **({"region_ids": merged_region_ids} if operation == "merge" else {}),
+            },
+        )
+
+    def stage_local_edit(self) -> AnnotationSession:
+        """Fork only the containers a local repair mutates, sharing immutable model data."""
+        staged = copy(self)
+        staged._history = self._history.copy()
+        staged._operations = self._operations.copy()
+        staged._undo = self._undo.copy()
+        staged._redo = self._redo.copy()
+        staged.events = self.events.copy()
+        return staged
+
+    def validate_repair(
+        self, selected: np.ndarray, target: bool, *, clip_rect: Sequence[object] | None = None,
+    ) -> np.ndarray:
+        """Validate every source pixel before permitting a single local edit."""
+        self._ensure_open()
+        active = self.selected_candidate
+        if active is None or not active.can_local_edit or self._accepted:
+            raise UnsupportedOperation("請選擇可編輯的遮罩。")
+        shape = (self.image_height, self.image_width)
+        if selected.shape != shape or selected.dtype != np.bool_ or not selected.any():
+            raise UnsupportedOperation("修補範圍無效或沒有差異。")
+        area = int(selected.sum())
+        x0, y0, x1, y1 = self.context.crop_rect_full
+        touched = selected[y0:y1, x0:x1]
+        if int(touched.sum()) != area:
+            raise UnsupportedOperation("修補超出工作範圍，請先延伸工作框。")
+        if clip_rect is not None:
+            left, top, right, bottom = validate_roi(clip_rect, shape)
+            if int(selected[top:bottom, left:right].sum()) != area:
+                raise UnsupportedOperation("完整區塊超出編輯範圍，請調整範圍或手修。")
+        if np.any(touched & self._manual_override_mask):
+            raise UnsupportedOperation("區塊包含已手修的像素，請改用畫筆或擦除。")
+        if np.any(selected & (self._locked_foreground | self._locked_background)):
+            raise UnsupportedOperation("區塊包含鎖定像素，請先解除鎖定或手修。")
+        if any(selected[p.y, p.x] and bool(p.label) != target for p in self._human_points):
+            raise UnsupportedOperation("修補與提示點衝突，請先調整提示點。")
+        if np.any(active.mask[touched] == target):
+            raise UnsupportedOperation("遮罩已變更，請重新檢查。")
+        return touched
+
+    def apply_repair(
+        self, selected: np.ndarray, target: bool, *, action: str, issue_id: str,
+        reference_id: str | None = None, clip_rect: Sequence[object] | None = None,
+    ) -> Candidate:
+        touched = self.validate_repair(selected, target, clip_rect=clip_rect)
+        parent = self.selected_candidate
+        assert parent is not None
+        newmask = parent.mask.copy()
+        newmask[touched] = target
+        self._snapshot()
+        return self._publish_local_edit(parent, newmask, touched, "local_repair", {
+            "issue_id": issue_id, "action": action, "pixels": int(touched.sum()),
+            "target": target, "selection_sha256": _mask_fingerprint(selected),
+            **({"reference_id": reference_id} if reference_id is not None else {}),
+            **({"clip_rect_full": list(clip_rect)} if clip_rect is not None else {}),
+        })
+
+    def _publish_local_edit(
+        self, parent: Candidate | None, newmask: np.ndarray, touched: np.ndarray,
+        operation: str, parameters: dict[str, Any],
+    ) -> Candidate:
+        override_mask = self._manual_override_mask.copy()
+        override_values = self._manual_override_values.copy()
         override_mask[touched] = True
         override_values[touched] = newmask[touched]
         self._manual_override_mask = override_mask
@@ -919,16 +1038,7 @@ class AnnotationSession:
             {
                 "sequence": len(self._operations) + 1,
                 "kind": "merge_regions" if operation == "merge" else ("fill_holes" if operation == "fill" else operation),
-                "parameters": {
-                    "points": [list(p) for p in points],
-                    "radius": radius,
-                    **({"clip_rect": list(edit_clip)} if edit_clip is not None else {}),
-                    **(
-                        {"region_ids": merged_region_ids}
-                        if operation == "merge"
-                        else {}
-                    ),
-                },
+                "parameters": parameters,
             }
         )
         self._candidates = {c.candidate_id: c}
@@ -944,7 +1054,7 @@ class AnnotationSession:
             self._record(
                 "regions_merged",
                 candidate_id=c.candidate_id,
-                region_ids=merged_region_ids,
+                region_ids=parameters["region_ids"],
             )
         return c
 
@@ -1161,7 +1271,7 @@ class AnnotationSession:
             crop_points,
             base._mask_state,
         )
-        raws = self.engine.backend.decode(self._encoded, prompt, multimask_count=1)
+        raws = self._decode_current(prompt)
         if not raws:
             raise UnsupportedOperation("backend returned no prompt replay mask")
         raw = raws[0]
@@ -1241,7 +1351,6 @@ class AnnotationSession:
             crop_points,
             base._mask_state,
         )
-        prior = self._capture_checkpoint()
         override_mask = self._manual_override_mask.copy()
         override_values = self._manual_override_values.copy()
         updated_point = next(point for point in updated if point.point_id == point_id)
@@ -1249,32 +1358,28 @@ class AnnotationSession:
             updated_point.y - self.context.crop_rect_full[1],
             updated_point.x - self.context.crop_rect_full[0],
         ] = False
-        try:
-            raws = self.engine.backend.decode(self._encoded, prompt, multimask_count=1)
-            if not raws:
-                raise UnsupportedOperation("backend returned no prompt replay mask")
-            raw = raws[0]
-            new, reason = self._make_candidate(
-                self._raw_with_mask(
-                    raw,
-                    self._compose(
-                        raw.mask,
-                        manual_override_mask=override_mask,
-                        manual_override_values=override_values,
-                    ),
+        raws = self._decode_current(prompt)
+        if not raws:
+            raise UnsupportedOperation("backend returned no prompt replay mask")
+        raw = raws[0]
+        new, reason = self._make_candidate(
+            self._raw_with_mask(
+                raw,
+                self._compose(
+                    raw.mask,
+                    manual_override_mask=override_mask,
+                    manual_override_values=override_values,
                 ),
-                base.source,
-                parent=current,
-                prompt_kind="box+human_points:prompt_updated",
-                points=updated,
-                validation_points=self._points_without_overrides(updated, override_mask),
-            )
-            if new is None:
-                reason_code = str((reason or {}).get("reason", "REFINEMENT_REJECTED"))
-                raise AcceptValidationError(f"prompt replay rejected: {reason_code}")
-        except Exception:
-            self._restore_checkpoint(prior)
-            raise
+            ),
+            base.source,
+            parent=current,
+            prompt_kind="box+human_points:prompt_updated",
+            points=updated,
+            validation_points=self._points_without_overrides(updated, override_mask),
+        )
+        if new is None:
+            reason_code = str((reason or {}).get("reason", "REFINEMENT_REJECTED"))
+            raise AcceptValidationError(f"prompt replay rejected: {reason_code}")
         self._snapshot()
         self._human_points = updated
         self._manual_override_mask = override_mask
@@ -1363,7 +1468,9 @@ class AnnotationSession:
         self._record("manual_empty_started")
         return candidate
 
-    def import_mask(self, full_mask: np.ndarray) -> Candidate:
+    def import_mask(
+        self, full_mask: np.ndarray, *, revision_source: Mapping[str, str] | None = None,
+    ) -> Candidate:
         """Install a validated full-image mask as the current editable draft.
 
         LabelMe/import adapters operate in source-image coordinates while the
@@ -1372,6 +1479,7 @@ class AnnotationSession:
         undo/redo, capability, and provenance rules as brush edits.
         """
         self._ensure_open()
+        source_kind = "revision_draft" if revision_source is not None else "labelme_import"
         array = np.asarray(full_mask, dtype=np.bool_)
         if array.shape != (self.image_height, self.image_width):
             raise InvalidImage("imported mask dimensions do not match the source image")
@@ -1379,13 +1487,15 @@ class AnnotationSession:
         crop_mask = np.array(array[y0:y1, x0:x1], copy=True)
         current = self.selected_candidate
         self._snapshot()
+        self._manual_override_mask = np.zeros(self.context.shape, dtype=np.bool_)
+        self._manual_override_values = np.zeros(self.context.shape, dtype=np.bool_)
         composed = self._compose(crop_mask)
         source = CandidateSource.MANUAL_EDIT if bool(composed.any()) else CandidateSource.MANUAL_EMPTY
         candidate, _reason = self._make_candidate(
             RawMask(composed, 1.0, 1.0, 0, None),
             source,
             parent=current,
-            prompt_kind="labelme_import",
+            prompt_kind=source_kind,
         )
         if candidate is None:
             # Imports are allowed to touch image/crop boundaries; QA reports
@@ -1399,7 +1509,7 @@ class AnnotationSession:
                     GeneratorKind.MANUAL,
                     source,
                     parent_candidate_id=current.candidate_id if current else None,
-                    prompt_kind="labelme_import",
+                    prompt_kind=source_kind,
                 ),
                 False,
                 True,
@@ -1420,28 +1530,25 @@ class AnnotationSession:
             uncertainty((candidate,), self.context.shape, self.context),
             ProposalDiagnostics(),
         )
-        self._record(
-            "labelme_import",
-            candidate_id=candidate.candidate_id,
-            mask_area=int(crop_mask.sum()),
-        )
+        details: dict[str, Any] = {"mask_area": int(crop_mask.sum())}
+        if revision_source is not None:
+            details["source"] = dict(revision_source)
+        self._record(source_kind, candidate_id=candidate.candidate_id, **details)
         return candidate
 
     def update_roi(self, roi: Sequence[object]) -> CropContext:
         new_context = create_crop_context((self.image_height, self.image_width), roi)
         if new_context == self.context:
             return self.context
-        if self._encoded is not None:
-            self.engine.backend.release(self._encoded)
+        self._release_encodings()
         self.context = new_context
         self.revision += 1
-        self._encoded = None
-        self._encoded_fingerprint = None
         self._candidates.clear()
         self._proposal = None
         self._current_id = None
         self._human_points.clear()
         self._undo.clear()
+        self._redo.clear()
         self._manual_mode = False
         self._pass_base_candidate_id = None
         # Frozen regions are authoritative in full-image coordinates and must
@@ -1489,8 +1596,19 @@ class AnnotationSession:
         self.revision += 1
         self._working_mask = extended
         self._model_mask = None
-        self._manual_override_mask = np.zeros(context.shape, dtype=np.bool_)
-        self._manual_override_values = np.zeros(context.shape, dtype=np.bool_)
+        # The undo checkpoint owns the old geometry. Never feed its model
+        # state back to the decoder while this larger crop is active.
+        if self._encoded is not None:
+            self._retired_encoding = self._encoded
+        self._encoded = None
+        self._encoded_fingerprint = None
+        self._pass_base_candidate_id = None
+        protected = np.zeros(context.shape, dtype=np.bool_)
+        values = np.zeros_like(protected)
+        protected[y:y+height, x:x+width] = self._manual_override_mask
+        values[y:y+height, x:x+width] = self._manual_override_values
+        self._manual_override_mask = protected
+        self._manual_override_values = values
         self._manual_mode = True
         mask = self._compose(extended)
         has_foreground = bool(mask.any())
@@ -1570,11 +1688,8 @@ class AnnotationSession:
             )
             raise AcceptValidationError("crop-edge warning requires explicit acknowledgement")
         self._record("commit_started", candidate_id=c.candidate_id)
-        full = reconstruct_full_mask(c.mask, self.context)
-        # The active candidate is crop-sized; merge any locked regions that
-        # originated in earlier passes/ROIs in source-image coordinates.
-        full[self._locked_foreground] = True
-        full[self._locked_background] = False
+        full = self.full_image_mask()
+        assert full is not None
         warnings = list(c.warnings)
         boundary = image_boundary_warning(full, self.context)
         if boundary:
@@ -1692,15 +1807,22 @@ class AnnotationSession:
     def mark_needs_review(self, reason: str, *, include_draft: bool = True) -> ReviewResult:
         return self.needs_review(reason, include_draft=include_draft)
 
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._record("job_cancel_requested")
+    def _release_encodings(self) -> None:
+        """Release active and undo-only model handles once when leaving an ROI."""
         released: set[str] = set()
-        for encoded in (self._encoded, *getattr(self, "_draft_encoded_states", ())):
+        for encoded in (self._encoded, self._retired_encoding, *self._draft_encoded_states):
             if encoded is not None and encoded.token not in released:
                 self.engine.backend.release(encoded)
                 released.add(encoded.token)
         self._encoded = None
+        self._retired_encoding = None
+        self._encoded_fingerprint = None
+        self._draft_encoded_states = ()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._record("job_cancel_requested")
+        self._release_encodings()
         self._closed = True
         self._record("session_closed")

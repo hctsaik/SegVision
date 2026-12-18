@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 
 import numpy as np
 
@@ -84,25 +84,12 @@ def shrink(mask: np.ndarray) -> np.ndarray:
 
 
 def fill_holes(mask: np.ndarray) -> np.ndarray:
-    arr = _mask(mask)
-    # Flood-fill background from the border; enclosed background becomes fill.
-    background = ~arr
-    seen = np.zeros_like(arr)
-    q: deque[tuple[int, int]] = deque()
-    h, w = arr.shape
-    for x in range(w):
-        q.append((x, 0))
-        q.append((x, h - 1))
-    for y in range(h):
-        q.append((0, y))
-        q.append((w - 1, y))
-    while q:
-        x, y = q.popleft()
-        if x < 0 or y < 0 or x >= w or y >= h or seen[y, x] or not background[y, x]:
-            continue
-        seen[y, x] = True
-        q.extend(((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)))
-    return arr | (background & ~seen)
+    """Fill all enclosed background only for the existing explicit/global operation."""
+    out = _mask(mask).copy()
+    for runs in enclosed_components4(out):
+        for y, left, right in runs:
+            out[y, left:right] = True
+    return out
 
 
 def connected_component(mask: np.ndarray, point: tuple[int, int]) -> np.ndarray:
@@ -131,3 +118,55 @@ def binary_iou(a: np.ndarray, b: np.ndarray) -> float:
         raise InvalidMask("IoU shapes differ")
     union = np.logical_or(aa, bb).sum()
     return 1.0 if union == 0 else float(np.logical_and(aa, bb).sum() / union)
+
+
+# (row, inclusive start column, exclusive end column) in source coordinates.
+PixelRun = tuple[int, int, int]
+
+
+def components4(mask: np.ndarray) -> list[list[PixelRun]]:
+    """Group horizontal runs by vertical overlap, never by diagonal contact.
+
+    A component is kept as its exact runs rather than a full-size mask. Only
+    the one selected for preview needs to be expanded to a dense array.
+    """
+    arr = _mask(mask)
+    parents: list[int] = []
+    runs: list[PixelRun] = []
+
+    def root(i: int) -> int:
+        while parents[i] != i:
+            parents[i] = parents[parents[i]]
+            i = parents[i]
+        return i
+
+    previous = range(0)
+    for y, row in enumerate(arr):
+        boundaries = np.flatnonzero(np.diff(row, prepend=False, append=False)).tolist()
+        start = len(runs)
+        above = previous.start
+        for left, right in zip(boundaries[::2], boundaries[1::2], strict=True):
+            index = len(runs)
+            runs.append((y, left, right))
+            parents.append(index)
+            while above < previous.stop and runs[above][2] <= left:
+                above += 1
+            j = above
+            while j < previous.stop and runs[j][1] < right:
+                a, b = root(index), root(j)
+                parents[max(a, b)] = min(a, b)
+                j += 1
+        previous = range(start, len(runs))
+    groups: dict[int, list[PixelRun]] = {}
+    for index, run in enumerate(runs):
+        groups.setdefault(root(index), []).append(run)
+    return list(groups.values())
+
+
+def enclosed_components4(mask: np.ndarray) -> Iterator[list[PixelRun]]:
+    """Return holes disconnected from every image edge by 4-connectivity."""
+    arr = _mask(mask)
+    h, w = arr.shape
+    for runs in components4(~arr):
+        if not any(y in (0, h - 1) or a == 0 or b == w for y, a, b in runs):
+            yield runs

@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import os
+import re
 import shutil
+import tempfile
 import threading
 import time
-import os
-import tempfile
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from copy import copy
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import wraps
 from pathlib import Path
@@ -29,10 +32,11 @@ from segvision.adapters.labelme import (
 )
 from segvision.adapters.png_sidecar import AcceptedStore, ReviewStore, _storage_key
 from segvision.adapters.yolo_review import write_yolo_review
-from segvision.application.qa import analyze_mask
+from segvision.application.config import QA_THRESHOLDS
+from segvision.application.qa import RepairRegion, analyze_mask, repair_regions
 from segvision.core.api import AnnotationSession, SegVisionEngine
 from segvision.core.candidate_policy import uncertainty
-from segvision.core.errors import PersistenceError
+from segvision.core.errors import PersistenceError, SegVisionError
 from segvision.core.geometry import CropContext, reconstruct_full_mask, validate_roi
 from segvision.core.recipe import CVRecipe
 from segvision.gui.controller import AnnotationController, WorkflowState
@@ -41,15 +45,34 @@ from segvision.runtime.jobs import Job, JobResult, JobRunner
 
 from .assets import AssetStore
 from .backend import default_backend
-from .datasets import Dataset, DatasetItem, open_dataset, open_dataset_file, read_gold, read_item_image
+from .datasets import (
+    Dataset,
+    DatasetItem,
+    open_dataset,
+    open_dataset_file,
+    read_gold,
+    read_item_image,
+)
 from .errors import ProtocolError, map_exception
 from .protocol import EVENT_KINDS, PROTOCOL_VERSION, event_validator
+from .workbench import Comparison, comparison_query, require_new_destination, revision_source
 
 _TERMINAL = {WorkflowState.ACCEPTED, WorkflowState.NEEDS_REVIEW}
+REPAIR_TTL_S = 120.0
+ANNOTATION_IMAGE_LIMIT = 32 * 1024 * 1024
+ANNOTATION_METADATA_LIMIT = 1024 * 1024
 
 
 def _now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+@dataclass(frozen=True)
+class PendingRepair:
+    preview_id: str
+    expires_at: float
+    params: dict[str, Any]
+    token: str
 
 
 @dataclass
@@ -73,8 +96,30 @@ class DesktopSession:
     closed: bool = False
     output_root: str | None = None
     saved_annotation: tuple[str, np.ndarray | None] | None = None
+    saved_source: dict[str, Any] | None = None
+    saved_output: Path | None = None
+    revision_source: dict[str, Any] | None = None
+    revision_request: tuple[str, str | None, int] | None = None
+    review_reason: str | None = None
+    dataset_grant: str = ""
+    comparison: Comparison | None = None
+    comparison_query: str | None = None
+    comparison_tokens: tuple[str, ...] = ()
     prototype_status: dict[str, Any] | None = None
+    pending_repair: PendingRepair | None = None
+    repair_requests: dict[str, tuple[str, int]] = field(default_factory=dict)
     mutation_lock: Any = field(default_factory=threading.Lock, repr=False, compare=False)
+
+
+@dataclass
+class AnnotationHandoff:
+    task_id: str
+    dataset_id: str
+    session_id: str
+    name: str
+    directory: tempfile.TemporaryDirectory[str]
+    imported_candidate_id: str | None = None
+    awaiting_label_choice: bool = False
 
 
 def _exclusive_session_mutation(method):
@@ -146,6 +191,7 @@ class DesktopApplication:
             self.engine = SegVisionEngine(self.backend)
             self._real_ready.set()
         self._datasets: dict[str, Dataset] = {}
+        self._dataset_grants: dict[str, str] = {}
         self._sessions: dict[str, DesktopSession] = {}
         self._idempotency: dict[tuple[str, str], dict[str, Any]] = {}
         self._events: list[dict[str, Any]] = []
@@ -158,6 +204,7 @@ class DesktopApplication:
         # retain only the opaque per-dataset association for work-queue scans.
         self._output_roots: dict[str, str] = {}
         self._labels_by_dataset: dict[str, tuple[dict[str, str], ...]] = {}
+        self._annotation_handoff: AnnotationHandoff | None = None
 
     def _load_real_backend(self) -> None:
         try:
@@ -248,8 +295,15 @@ class DesktopApplication:
             return None
         return self._idempotency.get((session_id, request_id))
 
+    def _clear_repair(self, sess: DesktopSession) -> None:
+        if sess.pending_repair is not None:
+            self.assets.discard(sess.pending_repair.token)
+            sess.pending_repair = None
+
     def _remember(self, session_id: str, request_id: str, body: dict[str, Any]) -> None:
         sess = self._sessions.get(session_id)
+        if sess is not None:
+            self._clear_repair(sess)
         if sess is not None and sess.core is not None and sess.workflow_state not in _TERMINAL:
             self._autosave(sess, body)
         self._idempotency[(session_id, request_id)] = body
@@ -273,7 +327,7 @@ class DesktopApplication:
         full[core.locked_foreground_full] = True
         full[core.locked_background_full] = False
         sess.persist["draft"] = {"state": "flushing", "dirty": True, "revision": core.revision}
-        payload = {
+        payload: dict[str, Any] = {
             "protocol_version": PROTOCOL_VERSION,
             "revision": core.revision,
             "class_id": sess.class_id,
@@ -292,8 +346,13 @@ class DesktopApplication:
             if core.selected_candidate is not None
             else None,
         }
+        if sess.revision_source:
+            payload["revision_source"] = dict(sess.revision_source)
         try:
-            from segvision.core.draft_checkpoint import dump_checkpoint, validate_checkpoint_for_save
+            from segvision.core.draft_checkpoint import (
+                dump_checkpoint,
+                validate_checkpoint_for_save,
+            )
 
             if sess.controller is None or sess.workflow_state not in {
                 WorkflowState.PROPOSAL_READY, WorkflowState.REFINED_READY,
@@ -318,6 +377,7 @@ class DesktopApplication:
                 "resumable": True,
                 "draft_id": record["draft_id"],
                 "revision": core.revision,
+                **({"source": dict(sess.revision_source)} if sess.revision_source else {}),
             }
             body["draft"] = dict(sess.persist["draft"])
         except Exception as exc:  # noqa: BLE001
@@ -329,6 +389,7 @@ class DesktopApplication:
             raise ProtocolError("unauthorized", "host must resolve the dataset grant")
         ds = open_dataset(resolved_path, grant_id=grant_id)
         self._datasets[ds.dataset_id] = ds
+        self._dataset_grants[ds.dataset_id] = grant_id
         self._labels_by_dataset[ds.dataset_id] = ds.labels
         return {
             "dataset_id": ds.dataset_id,
@@ -337,6 +398,85 @@ class DesktopApplication:
             "class_id": ds.class_id,
             "labels": [dict(label) for label in ds.labels],
         }
+
+    def open_annotation_handoff(self, *, task_id: str, name: str, image: bytes, annotation: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(task_id, str) or not re.fullmatch(r"[0-9a-f]{32}", task_id):
+            raise ProtocolError("validation_failed", "影像交接識別碼無效。")
+        if (
+            not isinstance(name, str) or not name or len(name) > 255 or name in {".", ".."}
+            or any(char in "/\\" or ord(char) < 32 for char in name)
+        ):
+            raise ProtocolError("validation_failed", "影像必須使用單一檔名。")
+        if not isinstance(annotation, dict) or not isinstance(annotation.get("shapes"), list):
+            raise ProtocolError("validation_failed", "交接的 LabelMe 標註無效。")
+        if not image or len(image) > ANNOTATION_IMAGE_LIMIT:
+            raise ProtocolError("validation_failed", "交接影像大小超過 32 MB。")
+        try:
+            with Image.open(io.BytesIO(image)) as picture:
+                suffix = {"PNG": ".png", "JPEG": ".jpg"}.get(picture.format or "")
+                if suffix is None or picture.width * picture.height > 24_000_000:
+                    raise ValueError("format or dimensions")
+                width, height = picture.size
+                picture.verify()
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            raise ProtocolError("validation_failed", "交接影像須為不超過 2400 萬像素的有效 PNG 或 JPEG。") from exc
+        if (
+            type(annotation.get("imageWidth")) is not int or type(annotation.get("imageHeight")) is not int
+            or (annotation["imageWidth"], annotation["imageHeight"]) != (width, height)
+        ):
+            raise ProtocolError("validation_failed", "交接的標註與影像尺寸不一致。")
+
+        with self._lock:
+            if self._annotation_handoff:
+                raise ProtocolError("validation_failed", "請先完成目前的 Annotation 交接。")
+            directory = tempfile.TemporaryDirectory(prefix="segvision-annotation-")
+            dataset: dict[str, Any] | None = None
+            snapshot: dict[str, Any] | None = None
+            try:
+                path = Path(directory.name) / f"image{suffix}"
+                path.write_bytes(image)
+                document = {**annotation, "imagePath": path.name, "imageData": None}
+                path.with_suffix(".json").write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+                dataset = self.open_dataset(grant_id=task_id, resolved_path=directory.name)
+                ds = self._datasets[dataset["dataset_id"]]
+                item = ds.items[0]
+                snapshot = self.create_session(dataset_id=ds.dataset_id, item_id=item.item_id, request_id=task_id)
+                labels: list[str] = []
+                if document["shapes"]:
+                    imported = self.labelme_import(snapshot["protocol_session_id"], None, use_sidecar=True, preserve_label=True)
+                    snapshot = imported.get("snapshot") or snapshot
+                    labels = imported.get("choose_label", [])
+                self._annotation_handoff = AnnotationHandoff(
+                    task_id, ds.dataset_id, snapshot["protocol_session_id"], name, directory,
+                    snapshot.get("selected_candidate_id"), bool(labels),
+                )
+                return {
+                    "dataset_id": ds.dataset_id,
+                    "item": {
+                        "item_id": item.item_id,
+                        "image_id": item.image_id,
+                        "display_name": name,
+                        "class_id": item.class_id,
+                        "status": "unstarted",
+                    },
+                    "snapshot": snapshot,
+                    "choose_label": labels,
+                }
+            except Exception:
+                self._idempotency.pop(("create", task_id), None)
+                if snapshot:
+                    self._sessions.pop(snapshot["protocol_session_id"], None)
+                if dataset:
+                    self._remove_annotation_dataset(dataset["dataset_id"])
+                directory.cleanup()
+                raise
+
+    def _remove_annotation_dataset(self, dataset_id: str) -> None:
+        self._datasets.pop(dataset_id, None)
+        self._dataset_grants.pop(dataset_id, None)
+        self._labels_by_dataset.pop(dataset_id, None)
+        self._draft_stores.pop(dataset_id, None)
+        self._output_roots.pop(dataset_id, None)
 
     def list_items(self, dataset_id: str, *, cursor: str | None = None, limit: int = 32) -> dict[str, Any]:
         ds = self._datasets.get(dataset_id)
@@ -392,13 +532,15 @@ class DesktopApplication:
             raise ProtocolError("validation_failed", "既有標註資料損壞或衝突；請先備份並修復後重試。")
         image = read_item_image(item)
         sid = uuid.uuid4().hex
-        sess = DesktopSession(sid, dataset_id, item, image, item.class_id)
-        if status["draft"] and status["status"] != "needs-review":
+        sess = DesktopSession(sid, dataset_id, item, image, item.class_id,
+                              dataset_grant=self._dataset_grants[dataset_id])
+        if status["draft"] and (status["status"] != "needs-review" or status.get("revision_draft")):
             # A fresh session must advertise the existing checkpoint before
             # prototype matching or editing can write another draft.
             sess.persist["draft"] = {"state": "available", "dirty": False, "resumable": True}
         elif output_root and status["status"] in {"accepted", "needs-review"}:
             sess.saved_annotation = self._load_saved_annotation(sess, output_root)
+            sess.saved_output = Path(output_root).resolve()
         self._sessions[sid] = sess
         if prototype_match and not sess.persist and sess.saved_annotation is None:
             snap = self._match_prototype_and_maybe_lock(sess, request_id)
@@ -421,6 +563,8 @@ class DesktopApplication:
                 mask = accepted.load_mask(pair)
                 if mask.shape != shape:
                     raise PersistenceError("saved mask shape does not match source")
+                sess.class_id = pair.sidecar["class_id"]
+                sess.saved_source = self._published_identity("accepted", pair.sidecar, "mask")
                 return "accepted", mask
 
             review = ReviewStore(output_root, read_only=True)
@@ -429,6 +573,7 @@ class DesktopApplication:
                 return None
             if side["source_sha256"] != source_sha:
                 raise PersistenceError("saved source image does not match")
+            sess.review_reason = side["reason"]
             draft = review.load_review_mask(side)
             if draft is None:
                 return "needs_review", None
@@ -436,7 +581,8 @@ class DesktopApplication:
             crop = validate_roi(side["crop_rect_full"], shape)
             if not (crop[0] <= roi[0] < roi[2] <= crop[2] and crop[1] <= roi[1] < roi[3] <= crop[3]):
                 raise PersistenceError("saved review ROI falls outside its crop")
-            context = CropContext(*shape, roi, crop)
+            context = CropContext(shape[0], shape[1], roi, crop)
+            sess.saved_source = self._published_identity("needs_review", side, "draft")
             return "needs_review", reconstruct_full_mask(draft, context)
         except (OSError, ValueError, PersistenceError) as exc:
             raise ProtocolError("validation_failed", "已儲存的標註與原圖不符或已損壞；請確認原圖與儲存資料夾。") from exc
@@ -448,7 +594,10 @@ class DesktopApplication:
         return sess
 
     def snapshot(self, session_id: str) -> dict[str, Any]:
-        sess = self.get_session(session_id)
+        return self._snapshot_for(self.get_session(session_id))
+
+    def _snapshot_for(self, sess: DesktopSession) -> dict[str, Any]:
+        session_id = sess.protocol_session_id
         core = sess.core
         controller = sess.controller
         revision = core.revision if core is not None else 0
@@ -533,6 +682,13 @@ class DesktopApplication:
             persist = {"kind": kind, "training_eligible": kind == "accepted"}
             if saved_mask is not None:
                 mask_token = self.assets.put_mask(saved_mask, session_id=session_id, revision=revision)
+        dataset = self._datasets.get(sess.dataset_id)
+        if dataset is not None:
+            try:
+                with open_dataset_file(dataset.root, sess.item.path.with_suffix(".json")):
+                    persist["has_labelme_sidecar"] = True
+            except (OSError, ValueError, ProtocolError):
+                pass  # The optional sidecar is absent, inaccessible or not a regular file.
         controls = (
             controller.controls
             if controller is not None
@@ -546,7 +702,16 @@ class DesktopApplication:
                 "fusion": False,
             }
         )
+        controls["local_repair"] = bool(core and selected and controls["local_edit"]
+                                        and sess.workflow_state not in _TERMINAL)
+        controls["mask_comparison"] = bool(dataset and not (
+            self._annotation_handoff and self._annotation_handoff.dataset_id == sess.dataset_id))
+        controls["revision_draft"] = bool(
+            core is None and sess.saved_annotation and sess.saved_annotation[1] is not None
+            and sess.saved_annotation[1].any()
+        )
         return {
+            **({"review_reason": sess.review_reason} if sess.review_reason else {}),
             "protocol_session_id": session_id,
             "workflow_state": sess.workflow_state.value,
             "revision": revision,
@@ -579,7 +744,7 @@ class DesktopApplication:
                 if core is not None and core._timing_measurement_status == "comparable" and first_locked is not None
                 else None
             ),
-            "persist": {**persist, "has_labelme_sidecar": sess.item.path.with_suffix(".json").is_file() and not sess.item.path.with_suffix(".json").is_symlink()},
+            "persist": persist,
             "controls": controls,
             "last_error": sess.last_error,
             "prototype": sess.prototype_status,
@@ -663,7 +828,12 @@ class DesktopApplication:
         self._await_real_backend()
         sess = self.get_session(session_id)
         self._require_revision(sess, base_revision)
-        if not class_id or class_id != sess.item.class_id:
+        handoff = self._annotation_handoff
+        is_handoff = handoff is not None and handoff.session_id == session_id
+        if handoff is not None and is_handoff and handoff.awaiting_label_choice:
+            raise ProtocolError("validation_failed", "請先選擇要編輯的標註類別，再使用 SAM 框選。")
+        expected_class = sess.class_id if is_handoff else sess.item.class_id
+        if not class_id or class_id != expected_class:
             raise ProtocolError("validation_failed", "class_id must come from dataset metadata")
         if output_root:
             sess.output_root = output_root
@@ -682,6 +852,31 @@ class DesktopApplication:
             sess.class_id = class_id
             sess.recipe_id = recipe_id
             self._run_sync(sess, request_id, "propose", controller.lock_roi)
+        elif handoff is not None and is_handoff and sess.workflow_state == WorkflowState.LOCAL_EDITING:
+            current = sess.core.selected_candidate
+            if current is None or current.candidate_id != handoff.imported_candidate_id:
+                raise ProtocolError("validation_failed", "目前遮罩已有手動修改，請先返回 Annotation 保存；不能用 SAM 覆蓋手動編輯。")
+            # The sidecar is an immutable handoff copy.  Start a separate SAM
+            # candidate only for the untouched import, preserving the original
+            # controller if inference fails. Annotation itself is unchanged
+            # until the operator explicitly returns and applies the result.
+            old_core, old_controller = sess.core, sess.controller
+            assert old_controller is not None
+            core = self.engine.start(sess.image, sess.item.image_id, class_id, roi, recipe)
+            # Preserve the session's monotonic revision across the new core.
+            core.revision = old_core.revision + 1
+            accepted, review = self._stores(sess)
+            controller = AnnotationController(core, accepted_store=accepted, review_store=review, actor=self.actor)
+            sess.core, sess.controller = core, controller
+            try:
+                self._run_sync(sess, request_id, "propose", controller.lock_roi)
+                if not core.selected_candidate or not core.selected_candidate.can_refine:
+                    raise ProtocolError("validation_failed", controller.last_error or "SAM 未產生可使用的遮罩，原標註已保留。")
+            except Exception:
+                sess.core, sess.controller = old_core, old_controller
+                sess.workflow_state = old_controller.state
+                self._autosave(sess, {})
+                raise
         else:
             if sess.workflow_state in _TERMINAL:
                 raise ProtocolError("validation_failed", "terminal workflow")
@@ -1058,17 +1253,97 @@ class DesktopApplication:
         self._require_revision(sess, base_revision)
         encode_before = getattr(self.backend, "encode_calls", 0)
         point = None if x is None or y is None else (int(x), int(y))
+        controller = sess.controller
         self._run_sync(
             sess,
             request_id,
             "prompt_update",
-            lambda: sess.controller.update_prompt(prompt_id, point, label),
+            lambda: controller.update_prompt(prompt_id, point, label),
         )
         if getattr(self.backend, "encode_calls", 0) != encode_before:
             raise ProtocolError("validation_failed", "prompt update must not encode")
         sess.workflow_state = sess.controller.state
         snap = self.snapshot(session_id)
         self._remember(session_id, request_id, snap)
+        return snap
+
+    @staticmethod
+    def _published_identity(kind: str, side: dict[str, Any], key: str) -> dict[str, Any]:
+        return {
+            "kind": kind, "version": str(side["revision"]), "sha256": side[key]["sha256"],
+            "identity": hashlib.sha256(json.dumps(side, sort_keys=True).encode()).hexdigest(),
+        }
+
+    def validate_dataset_grant(self, grant_id: str, path: str) -> dict[str, Any]:
+        for ds in tuple(self._datasets.values()):
+            if (self._dataset_grants.get(ds.dataset_id) == grant_id and ds.root.is_dir()
+                    and ds.root == Path(path).resolve()):
+                return {"dataset_id": ds.dataset_id, "class_id": ds.class_id,
+                        "item_count": len(ds.items), "display_name": ds.display_name}
+        raise ProtocolError("unauthorized", "資料夾授權已失效。")
+
+    def require_dataset_grant(self, session_id: str, grant: str | None, path: str | None) -> None:
+        sess = self.get_session(session_id)
+        dataset = self._datasets.get(sess.dataset_id)
+        if (not dataset or self._dataset_grants.get(sess.dataset_id) != sess.dataset_grant
+                or grant is not None and grant != sess.dataset_grant
+                or path and Path(path).resolve() != dataset.root):
+            raise ProtocolError("unauthorized", "資料夾授權與目前影像不符。")
+
+    def compare_masks(
+        self, session_id: str, *, base_revision: int, cancelled: Callable[[], bool] = lambda: False,
+    ) -> dict[str, Any]:
+        return comparison_query(self, self.get_session(session_id), base_revision, cancelled)
+
+    @_exclusive_session_mutation
+    def revision_draft(
+        self, session_id: str, *, request_id: str, base_revision: int,
+        comparison_id: str | None = None, output_root: str | None = None,
+    ) -> dict[str, Any]:
+        sess = self.get_session(session_id)
+        replay = self._replay(session_id, request_id)
+        identity = (request_id, comparison_id, base_revision)
+        if replay is not None:
+            if sess.revision_request != identity:
+                raise ProtocolError("validation_failed", "修訂請求編號已被使用。")
+            return replay
+        self._require_revision(sess, base_revision)
+        if sess.core is not None or sess.persist.get("draft", {}).get("dirty"):
+            raise ProtocolError("validation_failed", "已有編輯，請先處理草稿再建立修訂。")
+        mask, source = revision_source(self, sess, comparison_id, output_root)
+        if not mask.any():
+            raise ProtocolError("validation_failed", "空遮罩無法建立修訂草稿。")
+        roi = [0, 0, sess.image.shape[1], sess.image.shape[0]]
+        core = self.engine.start(sess.image, sess.item.image_id, sess.class_id, roi,
+                                 CVRecipe.disabled(sess.class_id))
+        core.import_mask(mask, revision_source=source)
+        controller = AnnotationController(core, actor=self.actor)
+        controller.state = WorkflowState.LOCAL_EDITING
+        staged = replace(sess, core=core, controller=controller, workflow_state=controller.state,
+                         persist={}, saved_annotation=None, review_reason=None, revision_source=source)
+        snap = self._snapshot_for(staged)
+        # Protect a concurrent fork of the same item in another session.
+        with self._lock:
+            self.require_dataset_grant(session_id, sess.dataset_grant, None)
+            if any(
+                not other.closed and other.dataset_id == sess.dataset_id
+                and other.item.item_id == sess.item.item_id
+                and other.persist.get("draft", {}).get("dirty")
+                for other in tuple(self._sessions.values())
+            ):
+                raise ProtocolError("revision_conflict", "此圖另有未儲存的編輯，請先處理草稿。")
+            existing = self._draft_store(sess).inspect(dataset_id=sess.dataset_id, item_id=sess.item.item_id)
+            if any(d.get("revision_draft") or not d.get("valid") for d in existing) or (
+                    existing and (not sess.saved_annotation or sess.saved_annotation[0] != "needs_review")):
+                raise ProtocolError("revision_conflict", "已存在草稿，請先恢復或處理原有草稿。")
+            self._autosave(staged, snap)
+            if snap["draft"].get("state") != "saved":
+                raise ProtocolError("validation_failed", "修訂草稿儲存失敗，原始版本未變更。")
+            sess.core, sess.controller, sess.workflow_state = core, controller, controller.state
+            sess.revision, sess.persist, sess.acknowledged = core.revision, staged.persist, []
+            sess.saved_annotation, sess.review_reason, sess.comparison = None, None, None
+            sess.revision_source, sess.revision_request = source, identity
+            self._idempotency[(session_id, request_id)] = snap
         return snap
 
     def draft_inspect(self, *, dataset_id: str, item_id: str) -> dict[str, Any]:
@@ -1135,6 +1410,12 @@ class DesktopApplication:
                 if record.get("protocol_version") != PROTOCOL_VERSION or record.get("image_id") != sess.item.image_id:
                     raise ValueError("draft protocol or image identity does not match")
                 core, extra = restore_checkpoint(self.engine, sess.image, sess.item.image_id, class_id, record.get("checkpoint"), mask)
+                origins = [
+                    event.get("details", {}).get("source")
+                    for event in core.events if event.get("event") == "revision_draft"
+                ]
+                if origins != ([record["revision_source"]] if "revision_source" in record else []):
+                    raise ValueError("修訂草稿來源與檢查點不符。")
                 workflow = WorkflowState(extra["workflow"])
                 if workflow not in {WorkflowState.PROPOSAL_READY, WorkflowState.REFINED_READY,
                                     WorkflowState.LOCAL_EDITING, WorkflowState.MANUAL_EMPTY}:
@@ -1148,9 +1429,13 @@ class DesktopApplication:
             controller.state = workflow
             controller._brush_mode = extra["brush_mode"]
             sess.core, sess.controller, sess.class_id, sess.workflow_state = core, controller, class_id, workflow
+            self._clear_repair(sess)
             sess.acknowledged = extra["acknowledged"]
+            sess.revision_source = record.get("revision_source")
             sess.persist["draft"] = {"state": "saved", "dirty": False, "resumable": True,
                                      "draft_id": record.get("draft_id"), "revision": core.revision}
+            if sess.revision_source:
+                sess.persist["draft"]["source"] = dict(sess.revision_source)
             result["snapshot"] = self.snapshot(session_id)
         return result
 
@@ -1163,51 +1448,200 @@ class DesktopApplication:
         )
         return {"dataset_id": dataset_id, "item_id": item_id, "discarded": removed}
 
+    @staticmethod
+    def _display_mask(sess: DesktopSession) -> np.ndarray | None:
+        if sess.core is not None:
+            return sess.core.full_image_mask()
+        return sess.saved_annotation[1] if sess.saved_annotation is not None else None
+
     def qa(self, session_id: str) -> dict[str, Any]:
         sess = self.get_session(session_id)
+        self.require_dataset_grant(session_id, sess.dataset_grant, None)
+        # Hold the mutation lock only to detach the inputs. Scanning a large
+        # image must not hold up an edit or mutate the session's persist state.
+        with sess.mutation_lock:
+            core = sess.core
+            full = self._display_mask(sess)
+            crop = core.context.crop_rect_full if core else None
+            references = core.reference_masks() if core else None
+        if full is None:
+            return {"schema_version": 1, "thresholds": dict(QA_THRESHOLDS),
+                    "has_mask": False, "issues": [], "blocking": False}
+        polygon_mask = clean_mask_for_polygon(full) if core and full.any() else None
+        report = analyze_mask(full, crop_rect=crop, polygon_mask=polygon_mask, references=references)
+        self.require_dataset_grant(session_id, sess.dataset_grant, None)
+        return report
+
+    def _resolve_repair(
+        self, sess: DesktopSession, *, base_revision: int, candidate_id: str,
+        issue_id: str, action: str, reference_id: str | None, clip_rect: list[int] | None,
+    ) -> tuple[RepairRegion, np.ndarray]:
+        self.require_dataset_grant(sess.protocol_session_id, sess.dataset_grant, None)
+        self._require_revision(sess, base_revision)
         core = sess.core
-        polygon_mask: np.ndarray | None = None
-        if core is None or core.composited_mask is None:
-            result = analyze_mask(np.zeros(sess.image.shape[:2], dtype=np.bool_))
-        else:
-            full_mask = reconstruct_full_mask(core.composited_mask, core.context)
-            try:
-                polygon_mask = clean_mask_for_polygon(full_mask)
-            except Exception:  # noqa: BLE001 - QA still reports the base mask
-                # Empty masks are reported by the base QA checks; there is no
-                # polygon preview to compare in that case.
-                polygon_mask = None
-            result = analyze_mask(
-                full_mask,
-                crop_rect=tuple(core.context.crop_rect_full),
-                polygon_mask=polygon_mask,
-            )
-        sess.persist["qa"] = result
-        return result
+        if core is None or sess.controller is None or sess.workflow_state not in {
+            WorkflowState.PROPOSAL_READY, WorkflowState.REFINED_READY,
+            WorkflowState.LOCAL_EDITING, WorkflowState.MANUAL_EMPTY,
+        }:
+            raise ProtocolError("validation_failed", "請先建立可編輯的遮罩。")
+        active = core.selected_candidate
+        if active is None or candidate_id != active.candidate_id:
+            raise ProtocolError("revision_conflict", "選項已變更，請重新檢查。")
+        full = core.full_image_mask()
+        assert full is not None
+        references = core.reference_masks() if reference_id is not None else {}
+        if reference_id is not None and reference_id not in references:
+            raise ProtocolError("revision_conflict", "參照選項已失效，請重新檢查。")
+        _, regions = repair_regions(full, references)
+        region = next((r for r in regions if r.issue_id == issue_id and r.action == action
+                       and r.reference_id == reference_id), None)
+        if region is None:
+            raise ProtocolError("revision_conflict", "找不到這處差異，請重新檢查。")
+        selected = region.selection(full.shape)
+        try:
+            core.validate_repair(selected, region.target, clip_rect=clip_rect)
+        except (SegVisionError, ValueError) as exc:
+            raise ProtocolError("validation_failed", str(exc)) from exc
+        return region, selected
+
+    @_exclusive_session_mutation
+    def repair_preview(
+        self, session_id: str, *, base_revision: int, candidate_id: str, issue_id: str,
+        action: str, reference_id: str | None = None, clip_rect: list[int] | None = None,
+    ) -> dict[str, Any]:
+        sess = self.get_session(session_id)
+        params: dict[str, Any] = {
+            "base_revision": base_revision, "candidate_id": candidate_id,
+            "issue_id": issue_id, "action": action, "reference_id": reference_id,
+            "clip_rect": list(clip_rect) if clip_rect is not None else None,
+        }
+        region, selected = self._resolve_repair(sess, **params)
+        preview_id = uuid.uuid4().hex
+        self.require_dataset_grant(session_id, sess.dataset_grant, None)
+        token = self.assets.put_mask(selected, session_id=session_id, revision=base_revision,
+                                     kind="difference_preview", ttl_s=REPAIR_TTL_S)
+        self._clear_repair(sess)
+        sess.pending_repair = PendingRepair(preview_id, time.monotonic() + REPAIR_TTL_S, params, token)
+        return {
+            "preview_id": preview_id, "base_revision": base_revision, "action": action,
+            "issue_id": issue_id, "bbox": region.bbox, "pixels": region.pixels,
+            "difference_preview": token,
+        }
+
+    @_exclusive_session_mutation
+    def repair_apply(
+        self, session_id: str, *, request_id: str, base_revision: int, preview_id: str,
+    ) -> dict[str, Any]:
+        sess = self.get_session(session_id)
+        self.require_dataset_grant(session_id, sess.dataset_grant, None)
+        if not request_id or not request_id.strip():
+            raise ProtocolError("validation_failed", "需要唯一的修補請求編號。")
+        cached = self._replay(session_id, request_id)
+        if cached is not None:
+            if sess.repair_requests.get(request_id) != (preview_id, base_revision):
+                raise ProtocolError("validation_failed", "此請求編號已用於其他操作。")
+            return cached
+        pending = sess.pending_repair
+        if (pending is None or pending.preview_id != preview_id
+                or pending.expires_at <= time.monotonic()
+                or pending.params["base_revision"] != base_revision):
+            raise ProtocolError("revision_conflict", "修補預覽已過期，請重新預覽。")
+        self.assets.get(pending.token)
+        region, selected = self._resolve_repair(sess, **pending.params)
+        assert sess.core is not None and sess.controller is not None
+        # Stage on detached mutable containers. No pixels or history are
+        # published if rendering or the durable draft write fails.
+        core = sess.core.stage_local_edit()
+        controller = copy(sess.controller)
+        controller.session = core
+        controller.apply_repair(
+            selected=selected, target=region.target, action=region.action, issue_id=region.issue_id,
+            reference_id=region.reference_id, clip_rect=pending.params["clip_rect"],
+        )
+        staged = replace(sess, core=core, controller=controller, workflow_state=controller.state,
+                         acknowledged=[], persist=dict(sess.persist), pending_repair=None)
+        snap = self._snapshot_for(staged)
+        self.require_dataset_grant(session_id, sess.dataset_grant, None)
+        self._autosave(staged, snap)
+        if snap.get("draft", {}).get("state") != "saved":
+            raise ProtocolError("validation_failed", "修補草稿無法儲存，原遮罩已保留，請重試。")
+        sess.core, sess.controller, sess.workflow_state = core, controller, controller.state
+        self._clear_repair(sess)
+        sess.persist, sess.acknowledged = staged.persist, []
+        sess.repair_requests[request_id] = (preview_id, base_revision)
+        self._idempotency[(session_id, request_id)] = snap
+        return snap
 
     def labelme_preview(self, session_id: str) -> dict[str, Any]:
         sess = self.get_session(session_id)
-        core = sess.core
-        if core is None or core.composited_mask is None:
+        self.require_dataset_grant(session_id, sess.dataset_grant, None)
+        with sess.mutation_lock:
+            full = self._display_mask(sess)
+            revision = sess.core.revision if sess.core else 0
+            label = sess.class_id or "Defect"
+        if full is None:
             raise ProtocolError("validation_failed", "LabelMe preview requires an annotation mask")
-        full = reconstruct_full_mask(core.composited_mask, core.context)
-        preview = preview_mask(full, image_path=f"{sess.item.image_id}.png", label=sess.class_id or "Defect")
+        preview = preview_mask(full, image_path=f"{sess.item.image_id}.png", label=label)
         cleaned = clean_mask_for_polygon(full)
+        difference = np.logical_xor(full, cleaned)
+        preview["changed_pixels"] = int(difference.sum())
+        identity = hashlib.sha256(f"{session_id}:{revision}:{label}".encode())
+        identity.update(full.tobytes())
+        identity.update(cleaned.tobytes())
+        preview["cleanup_id"] = identity.hexdigest()
+        self.require_dataset_grant(session_id, sess.dataset_grant, None)
         preview["assets"] = {
+            "original_preview": self.assets.put_mask(full, session_id=session_id, revision=revision),
             "polygon_preview": self.assets.put_mask(
-                cleaned,
-                session_id=session_id,
-                revision=core.revision,
-                kind="polygon_preview",
+                cleaned, session_id=session_id, revision=revision, kind="polygon_preview",
             ),
             "difference_preview": self.assets.put_mask(
-                np.logical_xor(full, cleaned),
-                session_id=session_id,
-                revision=core.revision,
-                kind="difference_preview",
+                difference, session_id=session_id, revision=revision, kind="difference_preview",
             ),
         }
         return preview
+
+    def _labelme_export_document(
+        self, sess: DesktopSession, image_path: str, *, acknowledge_cleanup: bool, allow_empty: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        core = sess.core
+        full = core.full_image_mask() if core else None
+        if full is None:
+            raise ProtocolError("validation_failed", "LabelMe export requires an annotation mask")
+        label = sess.class_id or "Defect"
+        if allow_empty and not full.any():
+            return {
+                "version": "5.5.0", "flags": {}, "shapes": [],
+                "imagePath": image_path, "imageData": None, "imageWidth": full.shape[1], "imageHeight": full.shape[0],
+            }, {}
+        preview = preview_mask(full, image_path=image_path, label=label)
+        from .config import LABELME_AREA_DELTA_TOLERANCE
+
+        if float(preview["area_delta_fraction"]) > LABELME_AREA_DELTA_TOLERANCE and not acknowledge_cleanup:
+            raise ProtocolError(
+                "validation_failed",
+                "LabelMe 清理會改變超過容許範圍的像素，請先在預覽中確認並明確允許輸出。",
+            )
+        return labelme_dict(full, image_path=image_path, label=label), preview
+
+    @_exclusive_session_mutation
+    def annotation_handoff_result(
+        self, session_id: str, *, task_id: str, base_revision: int, candidate_id: str, acknowledge_cleanup: bool,
+    ) -> dict[str, Any]:
+        handoff = self._annotation_handoff
+        if handoff is None or handoff.task_id != task_id or handoff.session_id != session_id:
+            raise ProtocolError("not_found", "找不到這個 Annotation 交接。")
+        sess = self.get_session(session_id)
+        self._require_revision(sess, base_revision)
+        candidate = sess.core.selected_candidate if sess.core is not None else None
+        if candidate is None or candidate.candidate_id != candidate_id:
+            raise ProtocolError("revision_conflict", "遮罩已更新，請再確認一次目前的結果。")
+        annotation, _ = self._labelme_export_document(
+            sess, handoff.name, acknowledge_cleanup=acknowledge_cleanup, allow_empty=True,
+        )
+        if len(json.dumps(annotation, ensure_ascii=True).encode("utf-8")) > ANNOTATION_METADATA_LIMIT:
+            raise ProtocolError("validation_failed", "多邊形資料超過 1 MB，請簡化遮罩後再試。")
+        return {"label": sess.class_id or "Defect", "annotation": annotation}
 
     @_exclusive_session_mutation
     def labelme_export(
@@ -1221,25 +1655,8 @@ class DesktopApplication:
         sess = self.get_session(session_id)
         if not output_root:
             raise ProtocolError("unauthorized", "LabelMe export requires an output grant")
-        core = sess.core
-        if core is None or core.composited_mask is None:
-            raise ProtocolError("validation_failed", "LabelMe export requires an annotation mask")
-        full = reconstruct_full_mask(core.composited_mask, core.context)
-        preview = preview_mask(full, image_path=sess.item.path.name, label=sess.class_id or "Defect")
-        from .config import LABELME_AREA_DELTA_TOLERANCE
-
-        if (
-            float(preview.get("area_delta_fraction", 0.0)) > LABELME_AREA_DELTA_TOLERANCE
-            and not acknowledge_cleanup
-        ):
-            raise ProtocolError(
-                "validation_failed",
-                "LabelMe 清理會改變超過容許範圍的像素，請先在預覽中確認並明確允許輸出。",
-            )
-        document = labelme_dict(
-            full,
-            image_path=sess.item.path.name,
-            label=sess.class_id or "Defect",
+        document, preview = self._labelme_export_document(
+            sess, sess.item.path.name, acknowledge_cleanup=acknowledge_cleanup,
         )
         if review_package:
             # Publish the whole dataset at once; an existing user's sidecar is never replaced.
@@ -1344,7 +1761,7 @@ class DesktopApplication:
             labels = [selected_label]
         configured = self._labels_by_dataset.get(sess.dataset_id, ())
         allowed_labels = {sess.class_id, "Defect"}
-        if preserve_label:
+        if preserve_label and selected_label is not None:
             allowed_labels.add(selected_label)
         allowed_labels.update(
             value
@@ -1398,13 +1815,17 @@ class DesktopApplication:
                 core, accepted_store=accepted, review_store=review, actor=self.actor
             )
         assert sess.core is not None and sess.controller is not None
-        sess.core.import_mask(mask)
+        imported_candidate = sess.core.import_mask(mask)
+        self._clear_repair(sess)
         sess.core.class_id = sess.class_id = imported_label
         sess.controller.state = WorkflowState.LOCAL_EDITING
         sess.workflow_state = sess.controller.state
+        if self._annotation_handoff and self._annotation_handoff.session_id == session_id:
+            self._annotation_handoff.imported_candidate_id = imported_candidate.candidate_id
+            self._annotation_handoff.awaiting_label_choice = False
         import hashlib
 
-        imported = {
+        imported: dict[str, Any] = {
             "session_id": session_id,
             "draft": {
                 "state": "imported",
@@ -1446,9 +1867,9 @@ class DesktopApplication:
             valid_pairs = accepted_store.load()
             valid_sidecars: set[str] = set()
             for pair in valid_pairs:
-                image_id = str(pair.sidecar.get("image", {}).get("image_id", ""))
-                if expected_names.get(pair.sidecar_path.name) == image_id:
-                    accepted_ids.add(image_id)
+                accepted_id = str(pair.sidecar.get("image", {}).get("image_id", ""))
+                if expected_names.get(pair.sidecar_path.name) == accepted_id:
+                    accepted_ids.add(accepted_id)
                     valid_sidecars.add(pair.sidecar_path.name)
             # Keep corruption visible to the queue instead of silently
             # treating a broken accepted pair as unstarted work.
@@ -1491,6 +1912,7 @@ class DesktopApplication:
                     "accepted": item.image_id in accepted_ids,
                     "needs_review": item.image_id in review_ids,
                     "draft": valid_draft,
+                    **({"revision_draft": True} if any(d.get("revision_draft") for d in drafts) else {}),
                 }
             )
         return {"dataset_id": dataset_id, "items": records, "counts": counts, "total": len(records)}
@@ -1572,6 +1994,9 @@ class DesktopApplication:
         if cached is not None:
             return cached
         sess = self.get_session(session_id)
+        handoff = self._annotation_handoff
+        if handoff and handoff.session_id == session_id and handoff.awaiting_label_choice:
+            raise ProtocolError("validation_failed", "請先選擇要編輯的標註類別，再開始編輯。")
         if sess.controller is None:
             if roi_xyxy is None:
                 raise ProtocolError("validation_failed", "manual editing requires a work-area rectangle")
@@ -1731,6 +2156,7 @@ class DesktopApplication:
         if sess.controller is None:
             raise ProtocolError("validation_failed", "no core session")
         self._require_revision(sess, base_revision)
+        require_new_destination(sess, output_root)
         if output_root:
             sess.output_root = output_root
             self._output_roots[sess.dataset_id] = output_root
@@ -1753,6 +2179,7 @@ class DesktopApplication:
             result = sess.controller.last_result
             from segvision.core.draft_checkpoint import restore_checkpoint
 
+            assert sess.core is not None
             lineage = getattr(sess.core, "_draft_lineage_id", sess.core.session_id)
             verified: dict[tuple[str, str], bool] = {}
 
@@ -1771,7 +2198,7 @@ class DesktopApplication:
                 try:
                     restored, _ = restore_checkpoint(self.engine, sess.image, sess.item.image_id, sess.class_id, checkpoint, mask)
                     verified[key] = getattr(restored, "_draft_lineage_id", None) == lineage
-                except Exception:  # Invalid or incompatible checkpoints must remain untouched.
+                except (PersistenceError, TypeError, ValueError, KeyError, OSError):  # Retain invalid drafts.
                     verified[key] = False
                 finally:
                     if restored is not None:
@@ -1831,6 +2258,7 @@ class DesktopApplication:
         if sess.controller is None:
             raise ProtocolError("validation_failed", "no core session")
         self._require_revision(sess, base_revision)
+        require_new_destination(sess, output_root)
         if output_root:
             sess.output_root = output_root
             self._output_roots[sess.dataset_id] = output_root
@@ -1838,6 +2266,7 @@ class DesktopApplication:
             sess.controller.accepted_store = accepted
             sess.controller.review_store = review
         sess.controller.needs_review(reason, include_draft=include_draft)
+        sess.review_reason = reason
         sess.workflow_state = sess.controller.state
         sess.persist = {"kind": "needs_review", "training_eligible": False, "reason": reason}
         snap = self.snapshot(session_id)
@@ -1854,6 +2283,9 @@ class DesktopApplication:
         if sess.core is not None:
             sess.core.close()
         sess.closed = True
+        for token in sess.comparison_tokens:
+            self.assets.discard(token)
+        sess.comparison_tokens = ()
         snap: dict[str, Any] = {
             "protocol_session_id": session_id,
             "workflow_state": sess.workflow_state.value,
@@ -1878,6 +2310,13 @@ class DesktopApplication:
         }
         self._remember(session_id, request_id, snap)
         self._sessions.pop(session_id, None)
+        with self._lock:
+            handoff = self._annotation_handoff
+            if handoff and handoff.session_id == session_id:
+                self._annotation_handoff = None
+                self._remove_annotation_dataset(handoff.dataset_id)
+                self._idempotency.pop(("create", handoff.task_id), None)
+                handoff.directory.cleanup()
         return snap
 
     def cancel(self, session_id: str, job_id: str) -> dict[str, Any]:
