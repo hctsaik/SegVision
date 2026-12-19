@@ -135,7 +135,7 @@ Candidate capabilities are explicit:
 ```text
 SAM candidate      can_refine=true,  can_local_edit=true
 CV direct candidate can_refine=false, can_local_edit=true
-manual candidate   can_refine=false, can_local_edit=true
+manual candidate   can_refine=inherited only when a SAM mask state is retained, can_local_edit=true
 ```
 
 v1 does not lazy-encode a CV-direct candidate. To obtain SAM point refinement, a new revision must run a SAM proposal path.
@@ -177,7 +177,7 @@ For non-direct proposals, one crop/revision performs one encoder call. Box-only 
 
 An optional safe-grid probe may run only after box candidates exist. It takes at most two points from an eroded stable intersection. It adds decoder calls, never encoder calls. It is omitted when no stable interior exists and is discarded after the first human point.
 
-Point refinement is allowed only for SAM-generated candidates. It preserves the original box, accumulated human points, and selected candidate previous state, requests a single result, and adds zero encoder calls.
+Point refinement is allowed for SAM-generated candidates and for manual candidates that retain a SAM mask state. It preserves the original box, accumulated human points, and selected candidate previous state, requests a single result, and adds zero encoder calls. Explicit local pixel overrides are composed over the decoder result.
 
 The candidate ranking layer uses validation filters, provider-local metrics, stability, duplicate distance, and warnings. It does not expose a fabricated cross-provider confidence.
 
@@ -193,9 +193,9 @@ direct     → cv_direct candidate, zero encoder calls
 
 The raw coarse mask never occupies a displayed candidate slot. `sam_cv` may replace one slot, so the GUI still displays no more than three candidates. A direct candidate still requires explicit human Accept.
 
-### 9. Local edit is a terminal model lock
+### 9. Local edits compose with later SAM refinement
 
-The first brush, erase, grow, shrink, or fill operation creates a manual candidate and disables model calls. Undo restores the exact prior checkpoint; only after undo to a SAM checkpoint can point refinement resume. No model/manual pixel merge algorithm is implemented in v1.
+The first brush, erase, grow, shrink, or fill operation creates a manual candidate while retaining its previous SAM mask state. A later point refinement runs the decoder from that state and overlays explicit foreground/background values for locally touched pixels, so untouched pixels can continue to follow SAM. A new prompt takes precedence at its exact pixel. Undo restores the exact prior checkpoint without calling the model.
 
 ### 10. GUI uses a cancellable state machine
 

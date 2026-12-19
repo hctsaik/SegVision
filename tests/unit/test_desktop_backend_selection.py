@@ -2,8 +2,71 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from segvision.application import backend as backend_module
 from segvision.application.backend import CropAwareFakeBackend, default_backend
+from segvision.core.errors import ModelArtifactError
+
+
+def test_official_git_direct_url_accepts_exact_commit(monkeypatch):
+    revision = "f706ad9c4eb7f219c00d9050e46328518ffb65d2"
+    record = {"url": "https://github.com/ChaoningZhang/MobileSAM.git",
+              "vcs_info": {"vcs": "git", "commit_id": revision}}
+    monkeypatch.setattr(backend_module, "distribution", lambda _: type(
+        "Package", (), {"read_text": lambda self, _: json.dumps(record)})())
+    backend_module._verify_mobile_sam_package_source(
+        revision, "https://github.com/ChaoningZhang/MobileSAM", "a" * 64)
+
+
+def test_official_archive_direct_url_requires_matching_archive_hash(monkeypatch):
+    revision = "f706ad9c4eb7f219c00d9050e46328518ffb65d2"
+    record = {"url": f"https://github.com/ChaoningZhang/MobileSAM/archive/{revision}.zip",
+              "archive_info": {"hashes": {"sha256": "a" * 64}}}
+    monkeypatch.setattr(backend_module, "distribution", lambda _: type(
+        "Package", (), {"read_text": lambda self, _: json.dumps(record)})())
+    backend_module._verify_mobile_sam_package_source(
+        revision, "https://github.com/ChaoningZhang/MobileSAM", "a" * 64)
+    record["archive_info"]["hashes"]["sha256"] = "b" * 64
+    with pytest.raises(ModelArtifactError):
+        backend_module._verify_mobile_sam_package_source(
+            revision, "https://github.com/ChaoningZhang/MobileSAM", "a" * 64)
+
+
+def test_direct_url_rejects_wrong_approved_repository_and_malformed_metadata(monkeypatch):
+    revision = "f706ad9c4eb7f219c00d9050e46328518ffb65d2"
+    record = {"url": "https://github.com/ChaoningZhang/MobileSAM.git",
+              "vcs_info": {"vcs": "git", "commit_id": revision}}
+    monkeypatch.setattr(backend_module, "distribution", lambda _: type(
+        "Package", (), {"read_text": lambda self, _: json.dumps(record)})())
+    with pytest.raises(ModelArtifactError):
+        backend_module._verify_mobile_sam_package_source(revision, "https://example.invalid/MobileSAM", "a" * 64)
+    monkeypatch.setattr(backend_module, "distribution", lambda _: type(
+        "Package", (), {"read_text": lambda self, _: "{"})())
+    with pytest.raises(ModelArtifactError):
+        backend_module._verify_mobile_sam_package_source(
+            revision, "https://github.com/ChaoningZhang/MobileSAM", "a" * 64)
+
+
+@pytest.mark.parametrize("record", [
+    {"url": "https://example.invalid/f706ad9c4eb7f219c00d9050e46328518ffb65d2"},
+    {"url": "https://github.com/ChaoningZhang/MobileSAM.git",
+     "vcs_info": {"vcs": "git", "commit_id": "0" * 40}},
+    {"url": "https://github.com/ChaoningZhang/MobileSAM.git",
+     "vcs_info": {"vcs": "hg", "commit_id": "f706ad9c4eb7f219c00d9050e46328518ffb65d2"}},
+    {"url": [], "vcs_info": {"vcs": "git", "commit_id": "f706ad9c4eb7f219c00d9050e46328518ffb65d2"}},
+    {"url": "https://github.com/ChaoningZhang/MobileSAM.git", "subdirectory": "other",
+     "vcs_info": {"vcs": "git", "commit_id": "f706ad9c4eb7f219c00d9050e46328518ffb65d2"}},
+    {"url": "https://github.com/ChaoningZhang/MobileSAM.git", "archive_info": {},
+     "vcs_info": {"vcs": "git", "commit_id": "f706ad9c4eb7f219c00d9050e46328518ffb65d2"}},
+])
+def test_direct_url_rejects_unapproved_repository_or_revision(monkeypatch, record):
+    revision = "f706ad9c4eb7f219c00d9050e46328518ffb65d2"
+    monkeypatch.setattr(backend_module, "distribution", lambda _: type(
+        "Package", (), {"read_text": lambda self, _: json.dumps(record)})())
+    with pytest.raises(ModelArtifactError):
+        backend_module._verify_mobile_sam_package_source(
+            revision, "https://github.com/ChaoningZhang/MobileSAM", "a" * 64)
 
 
 def test_desktop_backend_defaults_to_fake_without_real_request():

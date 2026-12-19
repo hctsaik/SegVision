@@ -35,6 +35,11 @@ pub const ALLOWED_COMMANDS: &[&str] = &[
     "sessions_redo",
     "sessions_update_prompt",
     "sessions_qa",
+    "sessions_repair_preview",
+    "sessions_repair_apply",
+    "sessions_compare_masks",
+    "sessions_revision_draft",
+
     "drafts_inspect",
     "drafts_flush",
     "drafts_load",
@@ -368,13 +373,16 @@ fn datasets_list_items(
 }
 
 #[tauri::command]
-fn datasets_work_status(state: State<AppState>, dataset_id: String) -> Result<Value, String> {
+fn datasets_work_status(
+    state: State<AppState>, dataset_id: String, output_grant_id: Option<String>,
+) -> Result<Value, String> {
+    let headers = output_headers(&state, output_grant_id.as_deref(), false)?;
     proxy(
         &state,
         "GET",
         &format!("/v1/datasets/{dataset_id}/work-status"),
         None,
-        &[],
+        &headers,
     )
 }
 
@@ -384,7 +392,9 @@ fn sessions_create(
     dataset_id: String,
     item_id: String,
     prototype_match: Option<bool>,
+    output_grant_id: Option<String>,
 ) -> Result<Value, String> {
+    let headers = output_headers(&state, output_grant_id.as_deref(), false)?;
     proxy(
         &state,
         "POST",
@@ -395,7 +405,7 @@ fn sessions_create(
             "base_revision": 0,
             "prototype_match": prototype_match.unwrap_or(false)
         }))),
-        &[],
+        &headers,
     )
 }
 
@@ -647,6 +657,70 @@ fn sessions_update_prompt(
 }
 
 #[tauri::command]
+fn sessions_repair_preview(
+    state: State<AppState>, session_id: String, base_revision: i64,
+    candidate_id: String, issue_id: String, action: String,
+    reference_id: Option<String>, clip_rect: Option<Vec<i64>>,
+) -> Result<Value, String> {
+    proxy(&state, "POST", &format!("/v1/sessions/{session_id}/repair-preview"),
+        Some(envelope(json!({
+            "session_id": session_id, "base_revision": base_revision,
+            "candidate_id": candidate_id, "issue_id": issue_id, "action": action,
+            "reference_id": reference_id, "clip_rect": clip_rect,
+        }))), &[])
+}
+
+#[tauri::command]
+fn sessions_repair_apply(
+    state: State<AppState>, session_id: String, base_revision: i64, preview_id: String,
+) -> Result<Value, String> {
+    proxy(&state, "POST", &format!("/v1/sessions/{session_id}/repair-apply"),
+        Some(envelope(json!({
+            "session_id": session_id, "base_revision": base_revision, "preview_id": preview_id,
+        }))), &[])
+}
+
+#[tauri::command]
+async fn sessions_compare_masks(
+    app: AppHandle,
+    session_id: String,
+    base_revision: i64,
+    grant_id: String,
+) -> Result<Value, String> {
+    // The host proxy uses blocking HTTP. Keep the window responsive while
+    // the worker evaluates large boundaries, including the Cancel control.
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let path = resolved_path(&state, &grant_id, "dataset")?;
+        proxy(
+            &state,
+            "POST",
+            &format!("/v1/sessions/{session_id}/compare-masks"),
+            Some(envelope(json!({
+                "session_id": session_id, "base_revision": base_revision, "grant_id": grant_id,
+            }))),
+            &[("X-SegVision-Resolved-Path", path)],
+        )
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+fn sessions_revision_draft(
+    state: State<AppState>, session_id: String, base_revision: i64, grant_id: String,
+    comparison_id: Option<String>, output_grant_id: Option<String>,
+) -> Result<Value, String> {
+    let mut headers = output_headers(&state, output_grant_id.as_deref(), comparison_id.is_none())?;
+    headers.push(("X-SegVision-Resolved-Path", resolved_path(&state, &grant_id, "dataset")?));
+    proxy(&state, "POST", &format!("/v1/sessions/{session_id}/revision-draft"),
+        Some(envelope(json!({
+            "session_id": session_id, "base_revision": base_revision,
+            "comparison_id": comparison_id, "grant_id": grant_id,
+        }))), &headers)
+}
+
+#[tauri::command]
 fn sessions_qa(state: State<AppState>, session_id: String) -> Result<Value, String> {
     proxy(
         &state,
@@ -746,13 +820,14 @@ fn labelme_export(
     session_id: String,
     output_grant_id: String,
     acknowledge_cleanup: Option<bool>,
+    review_package: Option<bool>,
 ) -> Result<Value, String> {
     let headers = output_headers(&state, Some(&output_grant_id), true)?;
     proxy(
         &state,
         "POST",
         "/v1/labelme/export",
-        Some(envelope(json!({"session_id": session_id, "acknowledge_cleanup": acknowledge_cleanup.unwrap_or(false)}))),
+        Some(envelope(json!({"session_id": session_id, "acknowledge_cleanup": acknowledge_cleanup.unwrap_or(false), "review_package": review_package.unwrap_or(false)}))),
         &headers,
     )
 }
@@ -761,7 +836,10 @@ fn labelme_export(
 fn labelme_import(
     state: State<AppState>,
     session_id: String,
-    document: Value,
+    document: Option<Value>,
+    use_sidecar: Option<bool>,
+    preserve_label: Option<bool>,
+    selected_label: Option<String>,
     label_mapping: Option<Value>,
     decision: Option<String>,
 ) -> Result<Value, String> {
@@ -769,7 +847,7 @@ fn labelme_import(
         &state,
         "POST",
         "/v1/labelme/import",
-        Some(envelope(json!({"session_id": session_id, "document": document, "label_mapping": label_mapping, "decision": decision}))),
+        Some(envelope(json!({"session_id": session_id, "document": document, "use_sidecar": use_sidecar.unwrap_or(false), "preserve_label": preserve_label.unwrap_or(false), "selected_label": selected_label, "label_mapping": label_mapping, "decision": decision}))),
         &[],
     )
 }
@@ -850,6 +928,48 @@ fn sessions_expand_roi(
         "POST",
         &format!("/v1/sessions/{session_id}/expand-roi"),
         Some(envelope(json!({"session_id": session_id, "base_revision": base_revision}))),
+        &[],
+    )
+}
+
+#[tauri::command]
+fn sessions_extend_edit_bottom(
+    state: State<AppState>,
+    session_id: String,
+    base_revision: i64,
+    bottom_y_exclusive: i64,
+) -> Result<Value, String> {
+    proxy(
+        &state,
+        "POST",
+        &format!("/v1/sessions/{session_id}/extend-edit-bottom"),
+        Some(envelope(json!({
+            "session_id": session_id,
+            "base_revision": base_revision,
+            "bottom_y_exclusive": bottom_y_exclusive
+        }))),
+        &[],
+    )
+}
+
+#[tauri::command]
+fn sessions_extend_edit_edge(
+    state: State<AppState>,
+    session_id: String,
+    base_revision: i64,
+    edge: String,
+    coordinate: i64,
+) -> Result<Value, String> {
+    proxy(
+        &state,
+        "POST",
+        &format!("/v1/sessions/{session_id}/extend-edit-edge"),
+        Some(envelope(json!({
+            "session_id": session_id,
+            "base_revision": base_revision,
+            "edge": edge,
+            "coordinate": coordinate
+        }))),
         &[],
     )
 }
@@ -1031,6 +1151,11 @@ pub fn run() {
             sessions_redo,
             sessions_update_prompt,
             sessions_qa,
+            sessions_repair_preview,
+            sessions_repair_apply,
+            sessions_compare_masks,
+            sessions_revision_draft,
+
             drafts_inspect,
             drafts_flush,
             drafts_load,
@@ -1044,6 +1169,8 @@ pub fn run() {
             updates_verify,
             sessions_begin_manual_empty,
             sessions_expand_roi,
+            sessions_extend_edit_bottom,
+            sessions_extend_edit_edge,
             sessions_accept,
             sessions_needs_review,
             sessions_close,

@@ -84,6 +84,7 @@ class AnnotationController:
         frozen_regions = getattr(self.session, "frozen_regions", ())
         foreground_regions = tuple(region for region in frozen_regions if region.label == 1)
         prompt_points = getattr(self.session, "prompt_points", ())
+        can_extend_crop = bool(c and c.can_local_edit and (editable or self.state == WorkflowState.MANUAL_EMPTY))
         return {
             "roi": self.state not in (WorkflowState.ACCEPTED, WorkflowState.NEEDS_REVIEW),
             "refine": bool(c and c.can_refine),
@@ -103,6 +104,10 @@ class AnnotationController:
             "next": self.next_enabled,
             "fusion": False,
             "lock_region": bool(c and editable),
+            "extend_edit_edge": can_extend_crop and self.session.context.crop_rect_full != (
+                0, 0, self.session.image_width, self.session.image_height,
+            ),
+            "extend_edit_bottom": can_extend_crop and self.session.context.crop_rect_full[3] < self.session.image_height,
             "unlock_region": bool(frozen_regions and editable),
             "next_region": bool(frozen_regions and editable),
             # Flatten protected foreground regions into the active manual
@@ -162,24 +167,34 @@ class AnnotationController:
         return self.session.select(candidates[card - 1].candidate_id)
 
     def clear_selection(self) -> None:
-        if self.state not in (WorkflowState.PROPOSAL_READY, WorkflowState.REFINED_READY):
+        if not self._proposal_tools_available():
             raise InvalidTransition("candidate selection cannot be cleared in this state")
         self.session.clear_selection()
 
+    def _proposal_tools_available(self) -> bool:
+        if self.state in (WorkflowState.PROPOSAL_READY, WorkflowState.REFINED_READY):
+            return True
+        # Undo keeps the brush affordance active. The restored candidate still
+        # determines whether its SAM tools can be used.
+        candidate = self.session.selected_candidate
+        return self.state == WorkflowState.LOCAL_EDITING and bool(candidate and candidate.can_refine)
+
     def point(self, x: int, y: int, label: int = 1) -> Candidate:
-        if self.state not in (WorkflowState.PROPOSAL_READY, WorkflowState.REFINED_READY):
+        candidate = self.session.selected_candidate
+        if candidate is None or not self._proposal_tools_available():
             raise InvalidTransition("point input is not available")
+        previous = self.state
         self.state = WorkflowState.REFINE_PENDING
         try:
-            c = self.session.refine(self.session.selected_candidate.candidate_id, (x, y), label)  # type: ignore[union-attr]
+            c = self.session.refine(candidate.candidate_id, (x, y), label)
             self.state = WorkflowState.REFINED_READY
             return c
         except Exception:
-            self.state = WorkflowState.PROPOSAL_READY
+            self.state = previous
             raise
 
     def delete_prompt(self, point_id: str) -> Candidate:
-        if self.state not in (WorkflowState.PROPOSAL_READY, WorkflowState.REFINED_READY):
+        if not self._proposal_tools_available():
             raise InvalidTransition("prompt deletion is not available")
         previous = self.state
         self.state = WorkflowState.REFINE_PENDING
@@ -247,7 +262,8 @@ class AnnotationController:
         if candidate.source.value in {"manual_edit", "manual_empty"}:
             return (
                 WorkflowState.LOCAL_EDITING
-                if candidate.source.value == "manual_edit" and bool(candidate.mask.any())
+                if candidate.can_refine
+                or (candidate.source.value == "manual_edit" and bool(candidate.mask.any()))
                 else WorkflowState.MANUAL_EMPTY
             )
         if candidate.can_refine:
@@ -304,6 +320,30 @@ class AnnotationController:
         self.state = WorkflowState.LOCAL_EDITING
         return c
 
+    def apply_repair(self, **kwargs: Any) -> Candidate:
+        if self.state not in (
+            WorkflowState.PROPOSAL_READY, WorkflowState.REFINED_READY,
+            WorkflowState.LOCAL_EDITING, WorkflowState.MANUAL_EMPTY,
+        ):
+            raise InvalidTransition("目前的狀態無法套用修補。")
+        candidate = self.session.apply_repair(**kwargs)
+        self.state = WorkflowState.LOCAL_EDITING
+        return candidate
+
+    def extend_edit_bottom(self, bottom_y_exclusive: int) -> Candidate:
+        if not self.controls["extend_edit_bottom"]:
+            raise InvalidTransition("work-crop bottom cannot be extended in the current state")
+        candidate = self.session.extend_edit_bottom(bottom_y_exclusive)
+        self.state = self._state_for_candidate(candidate)
+        return candidate
+
+    def extend_edit_edge(self, edge: str, coordinate: int) -> Candidate:
+        if not self.controls["extend_edit_edge"]:
+            raise InvalidTransition("work-crop edge cannot be extended in the current state")
+        candidate = self.session.extend_edit_edge(edge, coordinate)
+        self.state = self._state_for_candidate(candidate)
+        return candidate
+
     def manual_empty(self) -> Candidate:
         if self.state not in (WorkflowState.MANUAL_EMPTY, WorkflowState.PROPOSAL_READY):
             raise InvalidTransition("manual fallback unavailable")
@@ -318,6 +358,7 @@ class AnnotationController:
             WorkflowState.LOCAL_EDITING,
         ):
             raise InvalidTransition("accept is not available")
+        previous = self.state
         self.state = WorkflowState.VALIDATING
         try:
             result = self.session.accept(
@@ -327,7 +368,7 @@ class AnnotationController:
             )
         except Exception as exc:
             self.last_error = str(exc)
-            self.state = WorkflowState.LOCAL_EDITING
+            self.state = previous
             raise
         self._accept_pending = result
         self.last_result = result

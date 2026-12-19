@@ -334,7 +334,7 @@ def export_directory(
 def rasterize_labelme(
     document: dict[str, Any], *, image_width: int, image_height: int
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Strictly validate and rasterize supported LabelMe polygons."""
+    """Rasterize LabelMe shapes by testing pixel centres in image coordinates."""
     if not isinstance(document, dict):
         raise TypeError("LabelMe document must be an object")
     try:
@@ -350,10 +350,15 @@ def rasterize_labelme(
     canvas = np.zeros((image_height, image_width), dtype=np.bool_)
     labels: list[str] = []
     for index, shape in enumerate(shapes):
-        if not isinstance(shape, dict) or shape.get("shape_type") != "polygon":
-            raise ValueError(f"shape {index} is unsupported; only polygon is accepted")
+        if not isinstance(shape, dict) or shape.get("shape_type") not in {"polygon", "rectangle"}:
+            raise ValueError(f"shape {index} is unsupported; expected a polygon or rectangle")
         points = shape.get("points")
-        if not isinstance(points, list) or len(points) < 3:
+        if not isinstance(points, list):
+            raise ValueError(f"shape {index} requires points")
+        rectangle = shape["shape_type"] == "rectangle"
+        if rectangle and len(points) != 2:
+            raise ValueError(f"shape {index} rectangle requires two opposite corners")
+        if not rectangle and len(points) < 3:
             raise ValueError(f"shape {index} polygon requires at least three points")
         polygon: list[tuple[float, float]] = []
         for point in points:
@@ -366,8 +371,8 @@ def rasterize_labelme(
             if not (
                 np.isfinite(x)
                 and np.isfinite(y)
-                and 0 <= x < image_width
-                and 0 <= y < image_height
+                and 0 <= x <= image_width
+                and 0 <= y <= image_height
             ):
                 raise ValueError(f"shape {index} point is outside image bounds")
             polygon.append((x, y))
@@ -375,6 +380,16 @@ def rasterize_labelme(
         if not label:
             raise ValueError(f"shape {index} label is required")
         labels.append(label)
+        if rectangle:
+            (x0, y0), (x1, y1) = polygon
+            left, right = sorted((x0, x1))
+            top, bottom = sorted((y0, y1))
+            if left == right or top == bottom:
+                raise ValueError(f"shape {index} rectangle has no area")
+            x0, x1 = (max(0, int(np.ceil(v - 0.5))) for v in (left, right))
+            y0, y1 = (max(0, int(np.ceil(v - 0.5))) for v in (top, bottom))
+            canvas[y0:y1, x0:x1] = True
+            continue
         # Coordinates in a LabelMe polygon describe pixel boundaries.  Test
         # pixel centres explicitly so export/import does not grow every edge
         # by one pixel (PIL's inclusive polygon rasterizer does).

@@ -44,6 +44,12 @@ def aggregate_times(values_ms: Iterable[float]) -> dict[str, float | int]:
     }
 
 
+def timing_comparable(record: dict[str, Any]) -> bool:
+    timing = record.get("timing")
+    nested = timing.get("measurement_status") if isinstance(timing, dict) else None
+    return record.get("timing_measurement_status", nested) in (None, "comparable")
+
+
 def aggregate_outcomes(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
     """Aggregate final outcomes without dropping failed or unresolved images."""
     rows = list(records)
@@ -54,9 +60,12 @@ def aggregate_outcomes(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
     under_30 = [
         r
         for r in accepted
-        if isinstance(r.get("annotation_time_ms"), (int, float))
+        if timing_comparable(r) and isinstance(r.get("annotation_time_ms"), (int, float))
         and r["annotation_time_ms"] < 30_000
     ]
+    over_30 = [r for r in accepted if timing_comparable(r) and isinstance(r.get("annotation_time_ms"), (int, float)) and r["annotation_time_ms"] >= 30_000]
+    unavailable = [r for r in accepted if not timing_comparable(r) or not isinstance(r.get("annotation_time_ms"), (int, float))]
+    clock_ineligible = sum(not timing_comparable(r) for r in rows)
     timeouts = [r for r in rows if bool(r.get("timeout"))]
     return {
         "total_presented_images": len(rows),
@@ -65,7 +74,10 @@ def aggregate_outcomes(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
         "unresolved_at_cutoff_count": len(unresolved),
         "valid_accept_count": len(valid_accepts),
         "accepted_under_30_count": len(under_30),
-        "accepted_over_30_count": max(0, len(accepted) - len(under_30)),
+        "accepted_over_30_count": len(over_30),
+        "accepted_timing_unavailable_count": len(unavailable),
+        "timing_ineligible_count": clock_ineligible,
+        "timing_measurement_status": "not_comparable_clock_discontinuity" if clock_ineligible else "comparable",
         "sessions_with_timeout_count": len(timeouts),
         "backend_failure_count": sum(bool(r.get("backend_failed")) for r in rows),
         "save_failure_count": sum(bool(r.get("save_failed")) for r in rows),
@@ -75,7 +87,7 @@ def aggregate_outcomes(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
         "accepted_conditional_latency_ms": aggregate_times(
             r["annotation_time_ms"]
             for r in accepted
-            if isinstance(r.get("annotation_time_ms"), (int, float))
+            if timing_comparable(r) and isinstance(r.get("annotation_time_ms"), (int, float))
         ),
-        "all_image_accepted_under_30_rate": len(under_30) / len(rows) if rows else 0.0,
+        "all_image_accepted_under_30_rate": None if clock_ineligible else (len(under_30) / len(rows) if rows else 0.0),
     }

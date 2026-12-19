@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from segvision.core.errors import InvalidPoint
+from segvision.core.errors import InvalidPoint, InvalidRoi, StaleRevision
 from tests.e2e.helpers import make_session
 
 
@@ -162,3 +162,36 @@ def test_locked_region_survives_roi_change_and_is_committed_full_image():
         acknowledge_warnings=[warning.code for warning in session.selected_candidate.warnings]
     )
     assert np.all(result.full_image_mask[locked_full])
+
+
+def test_manual_bottom_extension_clamps_and_preserves_locked_foreground():
+    session, backend, original = _selected_session()
+    session.lock_component(_full_point(session, 6, 6), 1)
+    locked = session.locked_foreground_full
+    original = session.selected_candidate
+    old_context = session.context
+    old_revision = session.revision
+    ledger = list(backend.ledger)
+
+    with pytest.raises(InvalidRoi):
+        session.extend_edit_bottom(old_context.crop_rect_full[3])
+    assert session.selected_candidate is original
+    assert session.revision == old_revision
+
+    extended = session.extend_edit_bottom(session.image_height + 10)
+    assert session.context.user_roi_full == old_context.user_roi_full
+    assert session.context.crop_rect_full == (*old_context.crop_rect_full[:3], session.image_height)
+    assert session.revision == old_revision + 1
+    assert extended.source.value == "manual_edit" and not extended.can_refine
+    assert extended.provenance.parent_candidate_id == original.candidate_id
+    np.testing.assert_array_equal(extended.mask[: old_context.crop_height], original.mask)
+    assert not extended.mask[old_context.crop_height :].any()
+    np.testing.assert_array_equal(session.locked_foreground_full, locked)
+    with pytest.raises(StaleRevision):
+        session.select(original.candidate_id)
+
+    restored = session.undo()
+    assert restored is original and session.context == old_context
+    assert session.redo() is extended
+    assert session.context.crop_rect_full[3] == session.image_height
+    assert backend.ledger == ledger

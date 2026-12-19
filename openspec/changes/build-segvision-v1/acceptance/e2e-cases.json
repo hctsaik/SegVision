@@ -740,7 +740,7 @@
         "human_evidence": "none"
       },
       "oracles": [
-        "CV-direct and manual candidates reject refine with UnsupportedOperation and no lazy encode."
+        "CV-direct and manual-only candidates without retained SAM state reject refine with UnsupportedOperation and no lazy encode."
       ],
       "evidence": [
         "scenario-results.json",
@@ -757,17 +757,13 @@
       "category": "refine-edit",
       "mandatory": true,
       "requirement_refs": [
-        "AOB-R006",
         "PST-R008",
-        "SES-R008",
-        "UIW-R007"
+        "SES-R008"
       ],
       "scenario_refs": [
-        "AOB-R006-S04",
         "PST-R008-S01",
         "PST-R008-S02",
-        "SES-R008-S01",
-        "UIW-R007-S01"
+        "SES-R008-S01"
       ],
       "test_target": "tests/e2e/test_refine_and_edit.py::test_edit_01",
       "preconditions": [
@@ -803,15 +799,18 @@
       "mandatory": true,
       "requirement_refs": [
         "AOB-R006",
+        "SES-R008",
         "SES-R009",
         "UIW-R007",
         "UIW-R008"
       ],
       "scenario_refs": [
         "AOB-R006-S04",
+        "SES-R008-S04",
         "SES-R009-S01",
         "UIW-R008-S02",
         "SES-R009-S02",
+        "UIW-R007-S01",
         "UIW-R007-S02",
         "UIW-R008-S01",
         "UIW-R008-S03"
@@ -832,7 +831,7 @@
         "human_evidence": "none"
       },
       "oracles": [
-        "Point tools remain disabled during local edit; a late model result cannot overwrite the edit, and Undo restores the exact checkpoint without decode.",
+        "Point tools remain enabled for a manual candidate with retained SAM state; refinement uses one decoder and no encoder, preserves manually touched pixels, and Undo restores the exact checkpoint without decode.",
         "Undo with no earlier checkpoint is a safe no-op with unchanged revision, candidate hash, and backend ledger."
       ],
       "evidence": [

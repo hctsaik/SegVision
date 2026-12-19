@@ -20,6 +20,8 @@ export const OPERATIONS = [
   "sessions.update_prompt",
   "sessions.begin_manual_empty",
   "sessions.expand_roi",
+  "sessions.extend_edit_bottom",
+  "sessions.extend_edit_edge",
   "sessions.acknowledge_warning",
   "sessions.accept",
   "sessions.needs_review",
@@ -40,7 +42,11 @@ export const OPERATIONS = [
   "labels.reclassify",
   "updates.info",
   "updates.verify",
-  "assets.get"
+  "assets.get",
+  "sessions.repair_preview",
+  "sessions.repair_apply",
+  "sessions.compare_masks",
+  "sessions.revision_draft"
 ] as const;
 export type OperationName = (typeof OPERATIONS)[number];
 export const ERROR_CODES = [
@@ -91,6 +97,8 @@ export const ROUTES: Record<OperationName, { method: string; path: string }> = {
   "sessions.update_prompt": { method: "POST", path: "/v1/sessions/{session_id}/prompts/update" },
   "sessions.begin_manual_empty": { method: "POST", path: "/v1/sessions/{session_id}/manual-empty" },
   "sessions.expand_roi": { method: "POST", path: "/v1/sessions/{session_id}/expand-roi" },
+  "sessions.extend_edit_bottom": { method: "POST", path: "/v1/sessions/{session_id}/extend-edit-bottom" },
+  "sessions.extend_edit_edge": { method: "POST", path: "/v1/sessions/{session_id}/extend-edit-edge" },
   "sessions.acknowledge_warning": { method: "POST", path: "/v1/sessions/{session_id}/acknowledge-warning" },
   "sessions.accept": { method: "POST", path: "/v1/sessions/{session_id}/accept" },
   "sessions.needs_review": { method: "POST", path: "/v1/sessions/{session_id}/needs-review" },
@@ -111,5 +119,9 @@ export const ROUTES: Record<OperationName, { method: string; path: string }> = {
   "labels.reclassify": { method: "POST", path: "/v1/sessions/{session_id}/reclassify" },
   "updates.info": { method: "GET", path: "/v1/updates/info" },
   "updates.verify": { method: "POST", path: "/v1/updates/verify" },
-  "assets.get": { method: "GET", path: "/v1/assets/{token}" }
+  "assets.get": { method: "GET", path: "/v1/assets/{token}" },
+  "sessions.repair_preview": { method: "POST", path: "/v1/sessions/{session_id}/repair-preview" },
+  "sessions.repair_apply": { method: "POST", path: "/v1/sessions/{session_id}/repair-apply" },
+  "sessions.compare_masks": { method: "POST", path: "/v1/sessions/{session_id}/compare-masks" },
+  "sessions.revision_draft": { method: "POST", path: "/v1/sessions/{session_id}/revision-draft" }
 };

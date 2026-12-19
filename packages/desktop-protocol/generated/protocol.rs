@@ -20,6 +20,8 @@ pub const OPERATIONS: &[&str] = &[
     "sessions.update_prompt",
     "sessions.begin_manual_empty",
     "sessions.expand_roi",
+    "sessions.extend_edit_bottom",
+    "sessions.extend_edit_edge",
     "sessions.acknowledge_warning",
     "sessions.accept",
     "sessions.needs_review",
@@ -40,7 +42,11 @@ pub const OPERATIONS: &[&str] = &[
     "labels.reclassify",
     "updates.info",
     "updates.verify",
-    "assets.get"
+    "assets.get",
+    "sessions.repair_preview",
+    "sessions.repair_apply",
+    "sessions.compare_masks",
+    "sessions.revision_draft"
 ];
 pub const ERROR_CODES: &[&str] = &[
     "protocol_version_mismatch",

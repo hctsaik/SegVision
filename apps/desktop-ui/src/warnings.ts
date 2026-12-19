@@ -2,7 +2,7 @@ export type UiWarning = { code: string; message: string };
 
 const CHINESE_WARNING_MESSAGES: Record<string, string> = {
   TOUCHES_WORK_CROP_EDGE:
-    "遮罩碰到工作區邊界，目標可能沒有完整框入。請按「擴大框選」，或確認結果後再儲存。",
+    "遮罩碰到工作區邊界，目標可能沒有完整框入。請按「擴大框」，或確認結果後再儲存。",
   IMAGE_BOUNDARY_TRUNCATED: "目標碰到原始影像邊界，影像外的部分無法標註。",
 };
 

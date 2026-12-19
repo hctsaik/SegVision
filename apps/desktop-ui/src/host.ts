@@ -1,6 +1,58 @@
 import { PROTOCOL_VERSION } from "./protocol";
+import type { EditCropEdge } from "./coordinates";
+
+export type QaIssue = {
+  code: string;
+  severity: string;
+  message: string;
+  bbox?: number[];
+  issue_id?: string;
+  action?: string;
+  reference_id?: string;
+  measured?: Record<string, unknown>;
+  area?: number;
+};
+export type QaResult = { schema_version: number; issues: QaIssue[]; blocking: boolean; has_mask?: boolean };
+export type RepairInput = {
+  candidate_id: string;
+  issue_id: string;
+  action: string;
+  reference_id?: string;
+  clip_rect?: number[] | null;
+};
+export type RepairPreview = {
+  preview_id: string;
+  action: string;
+  bbox: number[];
+  pixels: number;
+  difference_preview: string;
+  issue_id: string;
+  base_revision: number;
+};
+type MaskSource = {version: string; sha256: string; mask_token: string};
+export type MaskComparison = {
+  comparison_id: string;
+  image_id: string;
+  class_id: string;
+  source_sha256: string;
+  prediction: MaskSource;
+  reference: MaskSource | null;
+  metrics: {
+    fp: number;
+    fn: number;
+    iou: number;
+    dice: number;
+    boundary_f1: number;
+    tolerance_px: number;
+    fp_bbox: number[] | null;
+    fn_bbox: number[] | null;
+    fp_token: string;
+    fn_token: string;
+  } | null;
+};
 
 export type Snapshot = {
+  review_reason?: string;
   protocol_session_id: string;
   workflow_state: string;
   revision: number;
@@ -27,6 +79,7 @@ export type Snapshot = {
     capabilities: { can_refine: boolean; can_local_edit: boolean; can_commit: boolean };
     mask_token: string;
     prompt_points?: Array<{ point_id?: string; x: number; y: number; label: 0 | 1 }>;
+    warnings?: Snapshot["warnings"];
   }>;
   warnings: Array<{ code: string; message: string }>;
   acknowledged_warnings?: string[];
@@ -37,9 +90,13 @@ export type Snapshot = {
     mask: string | null;
     locked_foreground?: string | null;
     locked_background?: string | null;
+    disagreement_mask?: string | null;
+    crop_edge_risk_mask?: string | null;
   };
   first_roi_locked_at?: number | null;
-  persist?: { kind?: string; training_eligible?: boolean };
+  timing_measurement_status?: "comparable" | "not_comparable_clock_discontinuity" | null;
+  annotation_elapsed_seconds?: number | null;
+  persist?: { kind?: string; training_eligible?: boolean; has_labelme_sidecar?: boolean };
   controls: Record<string, boolean>;
   last_error?: string | null;
   prototype?: {
@@ -63,8 +120,8 @@ export type Snapshot = {
       parameters?: Record<string, unknown>;
     }>;
   };
-  draft?: { state?: string; dirty?: boolean; error?: string | null };
-  qa?: { schema_version?: number; issues?: Array<{ code: string; severity: string; message: string; bbox?: number[] }>; blocking?: boolean };
+  draft?: { source?: Record<string, unknown>; draft_id?: string; state?: string; dirty?: boolean; resumable?: boolean; error?: string | null };
+  qa?: Partial<QaResult>;
 };
 
 export type LoadedAsset = {
@@ -96,6 +153,21 @@ export type DatasetWorkStatus = {
 
 export type FolderGrantKind = "dataset" | "output";
 
+export type AnnotationHandoffTask = {
+  originApp?: "cv-image-viewer";
+  taskId: string;
+  name: string;
+  image: Blob;
+  annotation: Record<string, unknown>;
+};
+
+export type OpenedAnnotationHandoff = {
+  dataset_id: string;
+  item: DatasetItemSummary;
+  snapshot: Snapshot;
+  choose_label: string[];
+};
+
 export type HostClient = {
   engineHealth(): Promise<{
     ready: boolean;
@@ -104,6 +176,10 @@ export type HostClient = {
   }>;
   engineRestart?(): Promise<{ state: string; restarted: boolean }>;
   pickerOpenFolder(kind: FolderGrantKind): Promise<{ grant_id: string; display_name: string }>;
+  openAnnotationHandoff?(task: AnnotationHandoffTask): Promise<OpenedAnnotationHandoff>;
+  annotationHandoffResult?(
+    taskId: string, sessionId: string, revision: number, candidateId: string, acknowledgeCleanup: boolean,
+  ): Promise<{ label: string; annotation: Record<string, unknown> }>;
   datasetsOpen(grantId: string): Promise<{ dataset_id: string; class_id: string; item_count: number }>;
   datasetsListItems(datasetId: string, cursor?: string | null): Promise<{
     items: DatasetItemSummary[];
@@ -144,10 +220,14 @@ export type HostClient = {
   sessionsUndo(sessionId: string, base: number): Promise<Snapshot>;
   sessionsRedo?(sessionId: string, base: number): Promise<Snapshot>;
   sessionsUpdatePrompt?(sessionId: string, base: number, promptId: string, x?: number, y?: number, label?: number): Promise<Snapshot>;
-  sessionsQa?(sessionId: string): Promise<{ schema_version: number; issues: Array<{ code: string; severity: string; message: string; bbox?: number[] }>; blocking: boolean }>;
+  sessionsQa?(sessionId: string): Promise<QaResult>;
+  sessionsRepairPreview?(sessionId: string, base: number, input: RepairInput): Promise<RepairPreview>;
+  sessionsRepairApply?(sessionId: string, base: number, previewId: string): Promise<Snapshot>;
+  sessionsCompareMasks?(sessionId: string, base: number, signal?: AbortSignal): Promise<MaskComparison>;
+  sessionsRevisionDraft?(sessionId: string, base: number, comparisonId?: string): Promise<Snapshot>;
   labelmePreview?(sessionId: string): Promise<Record<string, unknown>>;
-  labelmeExport?(sessionId: string, outputGrantId: string, acknowledgeCleanup?: boolean): Promise<Record<string, unknown>>;
-  labelmeImport?(sessionId: string, document: Record<string, unknown>, labelMapping?: Record<string, string>, decision?: "replace" | "cancel"): Promise<Record<string, unknown>>;
+  labelmeExport?(sessionId: string, outputGrantId: string, acknowledgeCleanup?: boolean, reviewPackage?: boolean): Promise<Record<string, unknown>>;
+  labelmeImport?(sessionId: string, document: Record<string, unknown> | null, labelMapping?: Record<string, string>, decision?: "replace" | "cancel", preserveLabel?: boolean, selectedLabel?: string): Promise<Record<string, unknown>>;
   draftsInspect?(datasetId: string, itemId: string): Promise<Record<string, unknown>>;
   draftsFlush?(sessionId: string, base: number): Promise<Snapshot>;
   draftsLoad?(datasetId: string, itemId: string, draftId?: string, sessionId?: string): Promise<Record<string, unknown>>;
@@ -158,6 +238,8 @@ export type HostClient = {
   updatesVerify?(packagePath: string): Promise<Record<string, unknown>>;
   sessionsManualEmpty(sessionId: string, base: number, roi?: number[] | null): Promise<Snapshot>;
   sessionsExpandRoi(sessionId: string, base: number): Promise<Snapshot>;
+  sessionsExtendEditBottom?(sessionId: string, base: number, bottom: number): Promise<Snapshot>;
+  sessionsExtendEditEdge?(sessionId: string, base: number, edge: EditCropEdge, coordinate: number): Promise<Snapshot>;
   sessionsAccept(
     sessionId: string,
     base: number,
@@ -243,27 +325,48 @@ async function sidecarJson<T>(
   return json as T;
 }
 
-export function createE2EHost(baseUrl: string, secret: string, datasetPath: string, outputPath: string): HostClient {
-  const headers = {
-    "X-SegVision-Launch-Secret": secret,
-    "X-SegVision-Protocol-Version": PROTOCOL_VERSION,
-    "X-SegVision-Host-Proxy": "1",
-    "X-SegVision-Resolved-Path": encodeHostPathHeader(datasetPath),
-    "X-SegVision-Output-Path": encodeHostPathHeader(outputPath),
-    "Content-Type": "application/json",
-  };
-  async function post<T>(path: string, body: Record<string, unknown>): Promise<T> {
+type HttpFolderAccess =
+  | { datasetPath: string; outputPath: string }
+  | { pickFolder: HostClient["pickerOpenFolder"]; outputGrant: () => string | undefined };
+
+function createHttpHost(baseUrl: string, secret: string, folders: HttpFolderAccess): HostClient {
+  function headers(path: string): Record<string, string> {
+    const values: Record<string, string> = {
+      "X-SegVision-Launch-Secret": secret,
+      "X-SegVision-Protocol-Version": PROTOCOL_VERSION,
+      "X-SegVision-Host-Proxy": "1",
+      "Content-Type": "application/json",
+    };
+    if ("outputGrant" in folders) {
+      const grant = folders.outputGrant();
+      if (grant && !path.startsWith("/v1/assets/") && path !== "/v1/health") {
+        values["X-SegVision-Output-Grant"] = grant;
+      }
+    } else {
+      values["X-SegVision-Resolved-Path"] = encodeHostPathHeader(folders.datasetPath);
+      values["X-SegVision-Output-Path"] = encodeHostPathHeader(folders.outputPath);
+    }
+    return values;
+  }
+  function outputSelection(grantId?: string | null) {
+    return "outputGrant" in folders
+      ? { output_grant_id: grantId || undefined }
+      : { output_root: folders.outputPath || undefined };
+  }
+  async function post<T>(path: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
     return sidecarJson<T>(`${baseUrl}${path}`, {
       method: "POST",
-      headers,
+      headers: headers(path),
+      signal,
       body: JSON.stringify({ protocol_version: PROTOCOL_VERSION, request_id: rid(), ...body }),
     });
   }
   async function get<T>(path: string): Promise<T> {
-    return sidecarJson<T>(`${baseUrl}${path}`, { headers });
+    return sidecarJson<T>(`${baseUrl}${path}`, { headers: headers(path) });
   }
   async function loadAsset(token: string): Promise<LoadedAsset> {
-    const res = await fetch(`${baseUrl}/v1/assets/${encodeURIComponent(token)}`, { headers });
+    const path = `/v1/assets/${encodeURIComponent(token)}`;
+    const res = await fetch(`${baseUrl}${path}`, { headers: headers(path) });
     if (!res.ok) {
       let code = "asset_load_failed";
       try {
@@ -276,11 +379,43 @@ export function createE2EHost(baseUrl: string, secret: string, datasetPath: stri
     }
     return { url: URL.createObjectURL(await res.blob()), revoke: true };
   }
+  // The managed proxy resolves dataset grants on datasets/open. Revalidate
+  // the opaque grant before reading a pair or forking a local draft.
+  let activeDatasetGrant: string | undefined;
+  async function revalidateDataset(signal?: AbortSignal) {
+    if ("outputGrant" in folders) {
+      if (!activeDatasetGrant) throw new Error("請重新選擇圖片資料夾。");
+      await post("/v1/datasets/open", {grant_id: activeDatasetGrant, base_revision: 0, validate_only: true}, signal);
+    }
+  }
   return {
     engineHealth: () => get("/v1/health"),
     engineRestart: () => post("/v1/engine/restart", {}),
-    pickerOpenFolder: async (kind) => ({ grant_id: `e2e-${kind}`, display_name: `e2e-${kind}` }),
-    datasetsOpen: (grantId) => post("/v1/datasets/open", { grant_id: grantId, base_revision: 0 }),
+    pickerOpenFolder: "pickFolder" in folders
+      ? folders.pickFolder
+      : async (kind) => ({ grant_id: `e2e-${kind}`, display_name: `e2e-${kind}` }),
+    openAnnotationHandoff: (task) => {
+      const metadata = new TextEncoder().encode(JSON.stringify({
+        task_id: task.taskId, name: task.name, annotation: task.annotation,
+      }));
+      const prefix = new Uint8Array(4);
+      new DataView(prefix.buffer).setUint32(0, metadata.byteLength);
+      const path = "/v1/assets/annotation-handoff";
+      return sidecarJson<OpenedAnnotationHandoff>(`${baseUrl}${path}`, {
+        method: "POST",
+        headers: { ...headers(path), "Content-Type": "application/octet-stream" },
+        body: new Blob([prefix, metadata, task.image]),
+      });
+    },
+    annotationHandoffResult: (taskId, sessionId, revision, candidateId, acknowledgeCleanup) =>
+      post(`/v1/annotation-handoffs/${encodeURIComponent(taskId)}/result`, {
+        session_id: sessionId, base_revision: revision, candidate_id: candidateId, acknowledge_cleanup: acknowledgeCleanup,
+      }),
+    datasetsOpen: async (grantId) => {
+      const result = await post<Awaited<ReturnType<HostClient["datasetsOpen"]>>>("/v1/datasets/open", { grant_id: grantId, base_revision: 0 });
+      activeDatasetGrant = grantId;
+      return result;
+    },
     datasetsListItems: (datasetId, cursor) =>
       get(`/v1/datasets/${datasetId}/items${cursor == null ? "" : `?cursor=${encodeURIComponent(cursor)}`}`),
     datasetsWorkStatus: (datasetId) => get(`/v1/datasets/${datasetId}/work-status`),
@@ -338,15 +473,33 @@ export function createE2EHost(baseUrl: string, secret: string, datasetPath: stri
         ...(x === undefined || y === undefined ? {} : { x, y }),
         ...(label === undefined ? {} : { label }),
       }),
+    sessionsRepairPreview: (sessionId, base, input) =>
+      post(`/v1/sessions/${sessionId}/repair-preview`, { ...input, base_revision: base }),
+    sessionsRepairApply: (sessionId, base, previewId) =>
+      post(`/v1/sessions/${sessionId}/repair-apply`, { base_revision: base, preview_id: previewId }),
+    sessionsCompareMasks: async (sessionId, base, signal) => {
+      await revalidateDataset(signal);
+      return post(`/v1/sessions/${sessionId}/compare-masks`, {base_revision: base, grant_id: activeDatasetGrant}, signal);
+    },
+    sessionsRevisionDraft: async (sessionId, base, comparisonId) => {
+      await revalidateDataset();
+      return post(`/v1/sessions/${sessionId}/revision-draft`, {base_revision: base, comparison_id: comparisonId, grant_id: activeDatasetGrant});
+    },
     sessionsQa: (sessionId) => post(`/v1/sessions/${sessionId}/qa`, {}),
     labelmePreview: (sessionId) => post("/v1/labelme/preview", { session_id: sessionId }),
-    labelmeExport: (sessionId, _outputGrantId, acknowledgeCleanup = false) => post("/v1/labelme/export", { session_id: sessionId, acknowledge_cleanup: acknowledgeCleanup }),
-    labelmeImport: (sessionId, document, labelMapping, decision) =>
+    labelmeExport: (sessionId, _outputGrantId, acknowledgeCleanup = false, reviewPackage = false) => post("/v1/labelme/export", { session_id: sessionId, acknowledge_cleanup: acknowledgeCleanup, review_package: reviewPackage }),
+    labelmeImport: (sessionId, document, labelMapping, decision, preserveLabel, selectedLabel) =>
       post("/v1/labelme/import", {
         session_id: sessionId,
         document,
         label_mapping: labelMapping,
+        use_sidecar: document === null, preserve_label: preserveLabel, selected_label: selectedLabel,
         decision,
+      }),
+    draftsLoad: (datasetId, itemId, draftId, sessionId) =>
+      post("/v1/drafts/load", {
+        dataset_id: datasetId, item_id: itemId, draft_id: draftId ?? null, session_id: sessionId ?? null,
+        base_revision: 0,
       }),
     draftsFlush: (sessionId, base) => post("/v1/drafts/flush", { session_id: sessionId, base_revision: base }),
     draftsDiscard: (datasetId, itemId, draftId) => post("/v1/drafts/discard", { dataset_id: datasetId, item_id: itemId, draft_id: draftId }),
@@ -357,18 +510,22 @@ export function createE2EHost(baseUrl: string, secret: string, datasetPath: stri
       }),
     sessionsExpandRoi: (sessionId, base) =>
       post(`/v1/sessions/${sessionId}/expand-roi`, { base_revision: base }),
-    sessionsAccept: (sessionId, base, acks, _outputGrantId, fitPrototype = false) =>
+    sessionsExtendEditBottom: (sessionId, base, bottom) =>
+      post(`/v1/sessions/${sessionId}/extend-edit-bottom`, { base_revision: base, bottom_y_exclusive: bottom }),
+    sessionsExtendEditEdge: (sessionId, base, edge, coordinate) =>
+      post(`/v1/sessions/${sessionId}/extend-edit-edge`, { base_revision: base, edge, coordinate }),
+    sessionsAccept: (sessionId, base, acks, outputGrantId, fitPrototype = false) =>
       post(`/v1/sessions/${sessionId}/accept`, {
         base_revision: base,
         acknowledge_warnings: acks,
         fit_prototype: fitPrototype,
-        output_root: outputPath || undefined,
+        ...outputSelection(outputGrantId),
       }),
-    sessionsNeedsReview: (sessionId, base, reason, _outputGrantId) =>
+    sessionsNeedsReview: (sessionId, base, reason, outputGrantId) =>
       post(`/v1/sessions/${sessionId}/needs-review`, {
         base_revision: base,
         reason,
-        output_root: outputPath || undefined,
+        ...outputSelection(outputGrantId),
       }),
     sessionsClose: (sessionId, base) => post(`/v1/sessions/${sessionId}/close`, { base_revision: base }),
     jobsCancel: (sessionId, jobId) =>
@@ -377,17 +534,32 @@ export function createE2EHost(baseUrl: string, secret: string, datasetPath: stri
   };
 }
 
+export function createE2EHost(baseUrl: string, secret: string, datasetPath: string, outputPath: string): HostClient {
+  return createHttpHost(baseUrl, secret, { datasetPath, outputPath });
+}
+
 export function createTauriHost(): HostClient {
+  let outputGrant: string | undefined;
+  let datasetGrant: string | undefined;
   return {
     engineHealth: () => tauriInvoke("engine_health", {}),
     engineRestart: () => tauriInvoke("engine_restart", {}),
-    pickerOpenFolder: (kind) => tauriInvoke("picker_open_folder", { kind }),
-    datasetsOpen: (grantId) => tauriInvoke("datasets_open", { grant_id: grantId }),
+    pickerOpenFolder: async (kind) => {
+      const result = await tauriInvoke<Awaited<ReturnType<HostClient["pickerOpenFolder"]>>>("picker_open_folder", { kind });
+      if (kind === "output") outputGrant = result.grant_id;
+      return result;
+    },
+    datasetsOpen: async (grantId) => {
+      const result = await tauriInvoke<Awaited<ReturnType<HostClient["datasetsOpen"]>>>("datasets_open", { grant_id: grantId });
+      datasetGrant = grantId;
+      return result;
+    },
     datasetsListItems: (datasetId, cursor) =>
       tauriInvoke("datasets_list_items", { dataset_id: datasetId, cursor: cursor ?? null }),
-    datasetsWorkStatus: (datasetId) => tauriInvoke("datasets_work_status", { dataset_id: datasetId }),
+    datasetsWorkStatus: (datasetId) => tauriInvoke("datasets_work_status", { dataset_id: datasetId, output_grant_id: outputGrant }),
     sessionsCreate: (datasetId, itemId, prototypeMatch = false) =>
       tauriInvoke("sessions_create", {
+        output_grant_id: outputGrant,
         dataset_id: datasetId,
         item_id: itemId,
         prototype_match: prototypeMatch,
@@ -454,12 +626,27 @@ export function createTauriHost(): HostClient {
         y: y ?? null,
         label: label ?? null,
       }),
+    sessionsRepairPreview: (sessionId, base, input) =>
+      tauriInvoke("sessions_repair_preview", {session_id: sessionId, base_revision: base, ...input}),
+    sessionsRepairApply: (sessionId, base, previewId) =>
+      tauriInvoke("sessions_repair_apply", {session_id: sessionId, base_revision: base, preview_id: previewId}),
+    sessionsCompareMasks: async (sessionId, base, signal) => {
+      signal?.throwIfAborted();
+      const result = await tauriInvoke<MaskComparison>("sessions_compare_masks", {
+        session_id: sessionId, base_revision: base, grant_id: datasetGrant,
+      });
+      signal?.throwIfAborted();
+      return result;
+    },
+    sessionsRevisionDraft: (sessionId, base, comparisonId) =>
+      tauriInvoke("sessions_revision_draft", {session_id: sessionId, base_revision: base, comparison_id: comparisonId ?? null,
+        grant_id: datasetGrant, output_grant_id: outputGrant}),
     sessionsQa: (sessionId) => tauriInvoke("sessions_qa", { session_id: sessionId }),
     labelmePreview: (sessionId) => tauriInvoke("labelme_preview", { session_id: sessionId }),
-    labelmeExport: (sessionId, outputGrantId, acknowledgeCleanup = false) =>
-      tauriInvoke("labelme_export", { session_id: sessionId, output_grant_id: outputGrantId, acknowledge_cleanup: acknowledgeCleanup }),
-    labelmeImport: (sessionId, document, labelMapping, decision) =>
-      tauriInvoke("labelme_import", { session_id: sessionId, document, label_mapping: labelMapping ?? null, decision: decision ?? null }),
+    labelmeExport: (sessionId, outputGrantId, acknowledgeCleanup = false, reviewPackage = false) =>
+      tauriInvoke("labelme_export", { session_id: sessionId, output_grant_id: outputGrantId, acknowledge_cleanup: acknowledgeCleanup, review_package: reviewPackage }),
+    labelmeImport: (sessionId, document, labelMapping, decision, preserveLabel, selectedLabel) =>
+      tauriInvoke("labelme_import", { session_id: sessionId, document, label_mapping: labelMapping ?? null, decision: decision ?? null, use_sidecar: document === null, preserve_label: preserveLabel, selected_label: selectedLabel }),
     draftsInspect: (datasetId, itemId) =>
       tauriInvoke("drafts_inspect", { dataset_id: datasetId, item_id: itemId }),
     draftsFlush: (sessionId, base) =>
@@ -486,6 +673,10 @@ export function createTauriHost(): HostClient {
       }),
     sessionsExpandRoi: (sessionId, base) =>
       tauriInvoke("sessions_expand_roi", { session_id: sessionId, base_revision: base }),
+    sessionsExtendEditBottom: (sessionId, base, bottom) =>
+      tauriInvoke("sessions_extend_edit_bottom", { session_id: sessionId, base_revision: base, bottom_y_exclusive: bottom }),
+    sessionsExtendEditEdge: (sessionId, base, edge, coordinate) =>
+      tauriInvoke("sessions_extend_edit_edge", { session_id: sessionId, base_revision: base, edge, coordinate }),
     sessionsAccept: (sessionId, base, acks, outputGrantId, fitPrototype = false) =>
       tauriInvoke("sessions_accept", {
         session_id: sessionId,
@@ -521,6 +712,8 @@ type CimHostBridge = {
   chooseFile?: (options: { properties?: string[] }) => Promise<{
     canceled?: boolean;
     paths?: string[];
+    grant_id?: string;
+    display_name?: string;
   }>;
 };
 
@@ -540,32 +733,21 @@ function folderDisplayName(path: string): string {
 }
 
 export async function pickDirectoryViaCimShell(title = "開啟資料夾"): Promise<string> {
-  const errors: string[] = [];
-  try {
-    const picked = await tauriInvokeRaw("plugin:dialog|open", {
-      directory: true,
-      multiple: false,
-      title,
-    });
-    const path = Array.isArray(picked) ? picked[0] : picked;
-    if (typeof path === "string" && path) return path;
-  } catch (error) {
-    errors.push(error instanceof Error ? error.message : String(error));
-  }
+  const cancelled = JSON.stringify({ code: "grant_invalid", message: "folder access was cancelled" });
   const cim = (window as unknown as { cimHost?: CimHostBridge }).cimHost;
   if (cim?.chooseFile) {
-    try {
-      const result = await cim.chooseFile({ properties: ["openDirectory"] });
-      if (!result.canceled && result.paths?.[0]) return result.paths[0];
-      throw JSON.stringify({ code: "grant_invalid", message: "folder access was cancelled" });
-    } catch (error) {
-      errors.push(error instanceof Error ? error.message : String(error));
-    }
+    const result = await cim.chooseFile({ properties: ["openDirectory"] });
+    if (!result.canceled && result.paths?.[0]) return result.paths[0];
+    throw cancelled;
   }
-  throw JSON.stringify({
-    code: "grant_invalid",
-    message: errors[0] || "folder picker is unavailable",
+  const picked = await tauriInvokeRaw("plugin:dialog|open", {
+    directory: true,
+    multiple: false,
+    title,
   });
+  const path = Array.isArray(picked) ? picked[0] : picked;
+  if (typeof path === "string" && path) return path;
+  throw cancelled;
 }
 
 export function createCimShellHost(baseUrl: string, secret: string): HostClient {
@@ -606,14 +788,21 @@ export function createCimShellHost(baseUrl: string, secret: string): HostClient 
     sessionsRedo: (sessionId, base) => live().sessionsRedo!(sessionId, base),
     sessionsUpdatePrompt: (sessionId, base, promptId, x, y, label) =>
       live().sessionsUpdatePrompt!(sessionId, base, promptId, x, y, label),
+    sessionsRepairPreview: (sessionId, base, input) => live().sessionsRepairPreview!(sessionId, base, input),
+    sessionsRepairApply: (sessionId, base, id) => live().sessionsRepairApply!(sessionId, base, id),
+    sessionsCompareMasks: (sessionId, base, signal) => live().sessionsCompareMasks!(sessionId, base, signal),
+    sessionsRevisionDraft: (sessionId, base, id) => live().sessionsRevisionDraft!(sessionId, base, id),
     sessionsQa: (sessionId) => live().sessionsQa!(sessionId),
     labelmePreview: (sessionId) => live().labelmePreview!(sessionId),
-    labelmeExport: (sessionId, outputGrantId, acknowledgeCleanup) => live().labelmeExport!(sessionId, outputGrantId, acknowledgeCleanup),
-    labelmeImport: (sessionId, document, labelMapping, decision) => live().labelmeImport!(sessionId, document, labelMapping, decision),
+    labelmeExport: (sessionId, outputGrantId, acknowledgeCleanup, reviewPackage) => live().labelmeExport!(sessionId, outputGrantId, acknowledgeCleanup, reviewPackage),
+    labelmeImport: (sessionId, document, labelMapping, decision, preserveLabel, selectedLabel) => live().labelmeImport!(sessionId, document, labelMapping, decision, preserveLabel, selectedLabel),
+    draftsLoad: (datasetId, itemId, draftId, sessionId) => live().draftsLoad!(datasetId, itemId, draftId, sessionId),
     draftsFlush: (sessionId, base) => live().draftsFlush!(sessionId, base),
     draftsDiscard: (datasetId, itemId, draftId) => live().draftsDiscard!(datasetId, itemId, draftId),
     sessionsManualEmpty: (sessionId, base, roi) => live().sessionsManualEmpty(sessionId, base, roi),
     sessionsExpandRoi: (sessionId, base) => live().sessionsExpandRoi(sessionId, base),
+    sessionsExtendEditBottom: (sessionId, base, bottom) => live().sessionsExtendEditBottom!(sessionId, base, bottom),
+    sessionsExtendEditEdge: (sessionId, base, edge, coordinate) => live().sessionsExtendEditEdge!(sessionId, base, edge, coordinate),
     sessionsAccept: (sessionId, base, acks, outputGrantId, fitPrototype) =>
       live().sessionsAccept(sessionId, base, acks, outputGrantId, fitPrototype),
     sessionsNeedsReview: (sessionId, base, reason, outputGrantId) =>
@@ -629,9 +818,22 @@ export function createCimShellHost(baseUrl: string, secret: string): HostClient 
  * the host, while folder selection is provided by window.cimHost.chooseFile.
  */
 export function createNativeAppHost(secret: string): HostClient {
-  return createCimShellHost(window.location.origin, secret);
+  let outputGrant: string | undefined;
+  return createHttpHost(window.location.origin, secret, {
+    outputGrant: () => outputGrant,
+    pickFolder: async (kind) => {
+      const cim = (window as unknown as { cimHost?: CimHostBridge }).cimHost;
+      if (!cim?.chooseFile) throw new Error("無法開啟 NativeApp 資料夾選擇器。");
+      const result = await cim.chooseFile({ properties: ["openDirectory"] });
+      if (result.canceled) throw new Error("folder access was cancelled");
+      if (!result.grant_id) throw new Error("NativeApp 未提供資料夾授權，請重新開啟應用程式。");
+      if (kind === "output") outputGrant = result.grant_id;
+      return { grant_id: result.grant_id, display_name: result.display_name || "已選取的資料夾" };
+    },
+  });
 }
 
+/** Installed NativeApp can serve the build without the adapter's injected config. */
 export async function bootstrapNativeAppHost(): Promise<HostClient | undefined> {
   try {
     const response = await fetch("/api/segvision/bootstrap", {
@@ -645,12 +847,12 @@ export async function bootstrapNativeAppHost(): Promise<HostClient | undefined> 
       signal: AbortSignal.timeout(5000),
     });
     if (!response.ok) return undefined;
-    const bootstrap = (await response.json()) as { secret?: unknown } | null;
-    if (typeof bootstrap?.secret === "string" && bootstrap.secret.trim()) {
-      return createNativeAppHost(bootstrap.secret);
+    const config = (await response.json()) as { secret?: unknown } | null;
+    if (typeof config?.secret === "string" && config.secret.trim()) {
+      return createNativeAppHost(config.secret);
     }
   } catch {
-    // Let App show its existing connection error without exposing launch configuration.
+    // App displays its regular connection error if the local host is unreachable.
   }
   return undefined;
 }

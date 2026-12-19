@@ -64,9 +64,10 @@ The GUI SHALL enable point refinement only when the selected candidate declares 
 - **WHEN** the selected source is `cv_direct`
 - **THEN** foreground and background point controls SHALL be disabled with an explanatory status, local editing SHALL remain available, and no encoder call SHALL be made
 
-#### Scenario: [UIW-R004-S03] Manual candidate rejects point refinement
+#### Scenario: [UIW-R004-S03] Refinement capability follows retained SAM state
 - **WHEN** the current source is `manual_empty` or `manual_edit`
-- **THEN** point controls SHALL be disabled, local editing SHALL remain available, and direct API refinement SHALL return `UnsupportedOperation`
+- **THEN** point controls SHALL remain enabled when the candidate retains a SAM mask state, and SHALL be disabled for manual-only candidates without one
+- **AND** direct API refinement SHALL reject candidates whose `can_refine` capability is false
 
 ### Requirement: [UIW-R005] Point refinement shall be previous-state and revision safe
 For a refinable candidate, the workflow SHALL send full-image foreground or background points to the session, SHALL retain the original box and accumulated human points, SHALL refine from the selected candidate's opaque previous state, and MUST NOT cause another encoder call. The first human point MUST invalidate auto-grid prompts and any current fusion result.
@@ -102,12 +103,14 @@ When proposal generation returns no candidate or a recoverable backend failure o
 - **WHEN** proposal work times out or raises a recoverable backend failure
 - **THEN** the GUI SHALL remain responsive and SHALL offer both manual-empty and Needs Review without displaying a stale or invented candidate
 
-### Requirement: [UIW-R007] Local editing shall lock out model mutation
-The first brush, erase, grow, shrink, or fill-holes operation SHALL create a manual checkpoint and SHALL prevent new model calls or late model results from modifying the mask. The workflow MUST NOT merge model output into manual pixels in v1.
+### Requirement: [UIW-R007] Local edits shall survive later SAM refinement
+The first brush, erase, grow, shrink, or fill-holes operation SHALL create a manual checkpoint. If the candidate retains a SAM mask state, the user SHALL be able to continue with point refinement without undoing the local edit. Later SAM results SHALL update pixels outside locally touched pixels while preserving each touched pixel's explicit manual value. A new prompt takes precedence at its exact pixel. Stale results from older jobs SHALL still be discarded.
 
-#### Scenario: [UIW-R007-S01] Local operation changes only the current mask
-- **WHEN** the user applies brush, erase, grow, shrink, or fill holes
-- **THEN** the session SHALL record the operation and resulting manual candidate while backend encode and decode counts remain unchanged
+#### Scenario: [UIW-R007-S01] Local edits compose with point refinement
+- **WHEN** the user applies brush, erase, grow, shrink, or fill holes and then refines a point
+- **THEN** the session SHALL record the local operation without a backend call, then issue one decoder-only refine request
+- **AND** the resulting mask SHALL retain all locally touched pixel values outside the new prompt pixel
+- **AND** the point controls SHALL remain available while the candidate retains SAM state
 
 #### Scenario: [UIW-R007-S02] Late model result arrives after local edit
 - **WHEN** an older model job completes after local editing has begun
@@ -118,15 +121,15 @@ The first brush, erase, grow, shrink, or fill-holes operation SHALL create a man
 - **THEN** the current candidate SHALL remain editable but SHALL fail Accept validation until foreground is restored or Needs Review is selected
 
 ### Requirement: [UIW-R008] Undo shall restore session-owned checkpoints
-Undo SHALL be implemented by the annotation session rather than a separate GUI mask history, SHALL restore the exact preceding candidate and operation state, and MUST NOT invoke the backend. Point refinement MAY become available again only after undo has restored a refinable model checkpoint.
+Undo SHALL be implemented by the annotation session rather than a separate GUI mask history, SHALL restore the exact preceding candidate and operation state, and MUST NOT invoke the backend. Undo across a local edit/refinement boundary SHALL restore the exact manual override layer and retained SAM state from that checkpoint.
 
 #### Scenario: [UIW-R008-S01] Undo a local operation
 - **WHEN** the user presses Undo after a local edit
 - **THEN** the prior mask, source, provenance, capability set, and operation history SHALL be restored exactly without a decoder call
 
-#### Scenario: [UIW-R008-S02] Undo returns to a SAM checkpoint
+#### Scenario: [UIW-R008-S02] Undo restores a SAM checkpoint
 - **WHEN** repeated Undo reaches the most recent SAM-generated checkpoint
-- **THEN** point tools SHALL become enabled again and a later point SHALL refine from that restored previous state
+- **THEN** point tools SHALL remain enabled and a later point SHALL refine from that restored previous state
 
 #### Scenario: [UIW-R008-S03] Undo has no earlier checkpoint
 - **WHEN** Undo is invoked at the first retained checkpoint

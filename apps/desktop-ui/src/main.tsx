@@ -43,7 +43,12 @@ async function initializeHost() {
     hostWindow.__SEGVISION_CIM_HOST__ = createCimShellHost(launch.sidecarUrl, launch.secret);
   } else if (import.meta.env.DEV && params.get("host") === "cim" && sidecar && params.get("secret")) {
     hostWindow.__SEGVISION_CIM_HOST__ = createCimShellHost(sidecar, params.get("secret") || "");
-  } else if (hasNativeAppBridge) {
+  } else if (
+    hasNativeAppBridge &&
+    !hostWindow.__SEGVISION_CIM_HOST__ &&
+    window.location.protocol === "http:" &&
+    window.location.hostname === "127.0.0.1"
+  ) {
     // The installed Runtime serves the static UI with only its public folder bridge.
     hostWindow.__SEGVISION_CIM_HOST__ = await bootstrapNativeAppHost();
   }

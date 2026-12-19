@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import stat
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
+from segvision.adapters.png_sidecar import is_generated_mask
 from segvision.application.config import DEFAULT_PROJECT_LABELS
 from segvision.defaults import DEFAULT_CLASS_ID
 
@@ -123,13 +127,13 @@ def _discover_paths(root: Path) -> list[Path]:
 
     def add_source(path: Path) -> None:
         if _is_source_image(path):
-            paths.add(
-                _path_within(
-                    root,
-                    path,
-                    message="dataset source image escapes the granted root",
-                )
+            resolved = _path_within(
+                root,
+                path,
+                message="dataset source image escapes the granted root",
             )
+            if not is_generated_mask(resolved):
+                paths.add(resolved)
 
     for path in root.iterdir():
         add_source(path)
@@ -198,8 +202,36 @@ def open_dataset(resolved_path: str, *, grant_id: str) -> Dataset:
         )
     if not items:
         raise ProtocolError("validation_failed", "dataset contains no images")
-    dataset_id = hashlib.sha256(f"{grant_id}:{root}".encode()).hexdigest()[:16]
+    # A Host grant is a short-lived access capability, not the identity of the
+    # folder. Reauthorizing the same canonical root must keep the same dataset
+    # namespace so saved drafts remain discoverable after a picker is reopened.
+    dataset_id = hashlib.sha256(f"segvision-dataset:{root}".encode("utf-8")).hexdigest()[:16]
     return Dataset(dataset_id, root.name, root, class_id, items, labels)
+
+
+@contextmanager
+def open_dataset_file(root: Path, path: Path):
+    """Open a checked regular dataset file, pinning directory handles on POSIX."""
+    relative = path.relative_to(root)
+    if not relative.parts or ".." in relative.parts or path.resolve() != path:
+        raise ProtocolError("validation_failed", "資料集檔案路徑已變更，請重新開啟。")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if os.open in os.supports_dir_fd:
+        parent = os.open(root, flags | os.O_DIRECTORY)
+        try:
+            for component in relative.parts[:-1]:
+                child = os.open(component, flags | os.O_DIRECTORY, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            fd = os.open(relative.name, flags, dir_fd=parent)
+        finally:
+            os.close(parent)
+    else:
+        fd = os.open(path, flags | getattr(os, "O_BINARY", 0))
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ProtocolError("validation_failed", "需要一般的本機檔案。")
+        yield stream
 
 
 def read_item_image(item: DatasetItem) -> np.ndarray:

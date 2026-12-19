@@ -62,7 +62,7 @@ Every run SHALL record `target_release_class` as `engineering` or `domain`; use 
 ## Hard prohibitions
 
 - No GPU, cloud inference, remote service, VLM, DINO, SAM 2/3, HQ-SAM, multi-provider hot path, or automatic Accept.
-- No per-image color sliders, default OR, more than three candidates, cloned filler candidates, or model overwrite after local edit.
+- No per-image color sliders, default OR, more than three candidates, or cloned filler candidates. SAM point refinement may follow local edits when SAM state remains available, but it must preserve every manually touched pixel.
 - No unapproved/checksum-invalid model; no commercial EdgeSAM without written permission; no unapproved GPL copy.
 - No fabricated performance, gold mask, human Accept, user study, legal approval, or release signoff.
 - No destructive reset/checkout/cleanup of user work.

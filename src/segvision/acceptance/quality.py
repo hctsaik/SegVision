@@ -7,6 +7,8 @@ from typing import Any
 
 import numpy as np
 
+from .observability import timing_comparable
+
 
 def boundary_pixels(mask: np.ndarray) -> np.ndarray:
     arr = np.asarray(mask, dtype=np.bool_)
@@ -59,11 +61,14 @@ def evaluate_domain_records(records: Iterable[dict[str, Any]]) -> dict[str, Any]
         "needs_review_count": review,
         "timeout_count": timeout,
         "timeout_rate": timeout / total if total else 0.0,
+        "timing_ineligible_count": sum(not timing_comparable(r) for r in rows),
         "accepted_under_30_count": sum(
-            r.get("outcome") == "accepted" and r.get("annotation_time_ms", 1e99) < 30000
+            r.get("outcome") == "accepted" and timing_comparable(r)
+            and isinstance(r.get("annotation_time_ms"), (int, float)) and r["annotation_time_ms"] < 30000
             for r in rows
         ),
         "accepted_conditional": [
-            r.get("annotation_time_ms") for r in rows if r.get("outcome") == "accepted"
+            r["annotation_time_ms"] for r in rows if r.get("outcome") == "accepted"
+            and timing_comparable(r) and isinstance(r.get("annotation_time_ms"), (int, float))
         ],
     }

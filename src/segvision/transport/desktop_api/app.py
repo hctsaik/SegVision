@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import threading
 from collections.abc import Iterator
 from typing import Any
 from urllib.parse import unquote
@@ -15,7 +17,12 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from segvision.application.errors import ProtocolError, map_exception
 from segvision.application.protocol import PROTOCOL_VERSION, operations
-from segvision.application.service import DesktopApplication
+from segvision.application.service import (
+    ANNOTATION_IMAGE_LIMIT,
+    ANNOTATION_METADATA_LIMIT,
+    DesktopApplication,
+)
+from segvision.core.geometry import EDIT_CROP_EDGES
 
 SECRET_HEADER = "x-segvision-launch-secret"
 VERSION_HEADER = "x-segvision-protocol-version"
@@ -23,6 +30,7 @@ HOST_HEADER = "x-segvision-host-proxy"
 PATH_HEADER = "x-segvision-resolved-path"
 OUTPUT_HEADER = "x-segvision-output-path"
 ACTOR_HEADER = "x-segvision-actor"
+ANNOTATION_UPLOAD_PATH = "/v1/assets/annotation-handoff"
 
 FROZEN = set(operations())
 
@@ -116,6 +124,14 @@ def create_app(
         body: dict[str, Any] | None = None
         raw = b""
         if request.method in {"POST", "PUT", "PATCH"}:
+            if request.method == "POST" and request.url.path == ANNOTATION_UPLOAD_PATH:
+                if _protocol_version(request) != PROTOCOL_VERSION:
+                    return fail("protocol_version_mismatch", f"protocol_version must be exactly {PROTOCOL_VERSION}", 400)
+                response = await call_next(request)
+                if origin and allowed_origin:
+                    for key, value in _cors_headers(origin).items():
+                        response.headers[key] = value
+                return response
             raw = await request.body()
             if raw:
                 try:
@@ -224,7 +240,49 @@ def create_app(
         if not grant_id:
             raise ProtocolError("validation_failed", "grant_id is required")
         path = _require_host_path(request)
+        if body.get("validate_only") is True:
+            return application.validate_dataset_grant(str(grant_id), path)
         return application.open_dataset(grant_id=str(grant_id), resolved_path=path)
+
+    @app.post(ANNOTATION_UPLOAD_PATH)
+    async def annotation_handoff_open(request: Request) -> dict[str, Any]:
+        if request.headers.get("content-type") != "application/octet-stream":
+            raise ProtocolError("validation_failed", "交接影像必須以二進位格式傳送。")
+        limit = 4 + ANNOTATION_METADATA_LIMIT + ANNOTATION_IMAGE_LIMIT
+        payload = bytearray()
+        async for chunk in request.stream():
+            if len(payload) + len(chunk) > limit:
+                raise ProtocolError("validation_failed", "交接影像或標註資料過大。")
+            payload.extend(chunk)
+        metadata_size = int.from_bytes(payload[:4], "big")
+        metadata_end = 4 + metadata_size
+        if not 0 < metadata_size <= ANNOTATION_METADATA_LIMIT or metadata_end >= len(payload):
+            raise ProtocolError("validation_failed", "交接資料格式無效。")
+        try:
+            metadata = json.loads(payload[4:metadata_end].decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+            raise ProtocolError("validation_failed", "交接標註必須是 JSON。") from exc
+        if not isinstance(metadata, dict) or set(metadata) != {"task_id", "name", "annotation"}:
+            raise ProtocolError("validation_failed", "交接資料欄位無效。")
+        from starlette.concurrency import run_in_threadpool
+
+        return await run_in_threadpool(
+            application.open_annotation_handoff, task_id=metadata["task_id"], name=metadata["name"],
+            image=bytes(memoryview(payload)[metadata_end:]), annotation=metadata["annotation"],
+        )
+
+    @app.post("/v1/annotation-handoffs/{task_id}/result")
+    def annotation_handoff_result(task_id: str, request: Request) -> dict[str, Any]:
+        body = _envelope(_body(request), mutating=True)
+        if type(body.get("base_revision")) is not int or not all(
+            isinstance(body.get(field), str) and body[field] for field in ("session_id", "candidate_id")
+        ):
+            raise ProtocolError("validation_failed", "交接結果需要目前影像與編修版本。")
+        return application.annotation_handoff_result(
+            body["session_id"], task_id=task_id, base_revision=body["base_revision"],
+            candidate_id=body["candidate_id"],
+            acknowledge_cleanup=body.get("acknowledge_cleanup") is True,
+        )
 
     @app.get("/v1/datasets/{dataset_id}/items")
     def list_items(
@@ -248,6 +306,7 @@ def create_app(
             item_id=str(body.get("item_id") or ""),
             request_id=str(body["request_id"]),
             prototype_match=bool(body.get("prototype_match")),
+            output_root=_output_path(request),
         )
 
     @app.get("/v1/sessions/{session_id}")
@@ -422,6 +481,36 @@ def create_app(
             base_revision=int(body["base_revision"]),
         )
 
+    @app.post("/v1/sessions/{session_id}/extend-edit-bottom")
+    def extend_edit_bottom(session_id: str, request: Request) -> dict[str, Any]:
+        body = _envelope(_body(request), mutating=True, session_id=session_id)
+        bottom = body.get("bottom_y_exclusive")
+        if type(bottom) is not int:
+            raise ProtocolError("validation_failed", "bottom_y_exclusive must be an integer")
+        return application.extend_edit_bottom(
+            session_id,
+            request_id=str(body["request_id"]),
+            base_revision=int(body["base_revision"]),
+            bottom_y_exclusive=bottom,
+        )
+
+    @app.post("/v1/sessions/{session_id}/extend-edit-edge")
+    def extend_edit_edge(session_id: str, request: Request) -> dict[str, Any]:
+        body = _envelope(_body(request), mutating=True, session_id=session_id)
+        edge = body.get("edge")
+        coordinate = body.get("coordinate")
+        if not isinstance(edge, str) or edge not in EDIT_CROP_EDGES:
+            raise ProtocolError("validation_failed", "edge must be left, top, right, or bottom")
+        if type(coordinate) is not int:
+            raise ProtocolError("validation_failed", "coordinate must be an integer")
+        return application.extend_edit_edge(
+            session_id,
+            request_id=str(body["request_id"]),
+            base_revision=int(body["base_revision"]),
+            edge=edge,
+            coordinate=coordinate,
+        )
+
     @app.post("/v1/sessions/{session_id}/acknowledge-warning")
     def ack(session_id: str, request: Request) -> dict[str, Any]:
         body = _envelope(_body(request), mutating=True, session_id=session_id)
@@ -514,6 +603,81 @@ def create_app(
             draft_id=str(body["draft_id"]) if body.get("draft_id") else None,
         )
 
+    def _workbench_body(
+        request: Request, session_id: str, *, required: tuple[str, ...] = (),
+        optional: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        body = _envelope(_body(request), mutating=True, session_id=session_id)
+        fields = {"request_id", "session_id", "protocol_version", "base_revision", *required, *optional}
+        if (set(body) - fields or type(body.get("base_revision")) is not int
+                or body["base_revision"] < 0 or not body["request_id"].strip()):
+            raise ProtocolError("validation_failed", "工作台欄位或版本無效。")
+        for key in required + optional:
+            if key == "clip_rect":
+                clip = body.get(key)
+                if clip is not None and (not isinstance(clip, list) or len(clip) != 4
+                                         or any(type(v) is not int for v in clip)):
+                    raise ProtocolError("validation_failed", "編輯範圍需使用四個整數。")
+            elif key in required or body.get(key) is not None:
+                if not isinstance(body.get(key), str) or not body[key].strip():
+                    raise ProtocolError("validation_failed", "缺少有效的操作識別碼。")
+        return body
+
+    def _workbench_grant(request: Request, session_id: str, body: dict[str, Any]) -> None:
+        # A managed host sends its opaque grant after revalidation. The
+        # standalone host also supplies the resolved path out of band.
+        path = _require_host_path(request) if request.headers.get(PATH_HEADER) else None
+        if not body.get("grant_id") and not path:
+            raise ProtocolError("unauthorized", "需要目前資料夾的授權。")
+        application.require_dataset_grant(session_id, body.get("grant_id"), path)
+
+    @app.post("/v1/sessions/{session_id}/repair-preview")
+    def repair_preview(session_id: str, request: Request) -> dict[str, Any]:
+        body = _workbench_body(request, session_id, required=("candidate_id", "issue_id", "action"),
+                               optional=("reference_id", "clip_rect"))
+        if body["action"] not in {"remove_fragment", "fill_hole", "use_reference"}:
+            raise ProtocolError("validation_failed", "未知的局部修補動作。")
+        return application.repair_preview(
+            session_id, base_revision=body["base_revision"], candidate_id=body["candidate_id"],
+            issue_id=body["issue_id"], action=body["action"], reference_id=body.get("reference_id"),
+            clip_rect=body.get("clip_rect"),
+        )
+
+    @app.post("/v1/sessions/{session_id}/repair-apply")
+    def repair_apply(session_id: str, request: Request) -> dict[str, Any]:
+        body = _workbench_body(request, session_id, required=("preview_id",))
+        return application.repair_apply(
+            session_id, request_id=body["request_id"], base_revision=body["base_revision"],
+            preview_id=body["preview_id"],
+        )
+
+    @app.post("/v1/sessions/{session_id}/compare-masks")
+    async def compare_masks(session_id: str, request: Request) -> dict[str, Any]:
+        body = _workbench_body(request, session_id, optional=("grant_id",))
+        _workbench_grant(request, session_id, body)
+        cancelled = threading.Event()
+        task = asyncio.create_task(asyncio.to_thread(
+            application.compare_masks, session_id, base_revision=body["base_revision"],
+            cancelled=cancelled.is_set,
+        ))
+        try:
+            while not task.done():
+                await asyncio.wait({task}, timeout=0.05)
+                if not task.done() and await request.is_disconnected():
+                    cancelled.set()
+            return await task
+        finally:
+            cancelled.set()
+
+    @app.post("/v1/sessions/{session_id}/revision-draft")
+    def revision_draft(session_id: str, request: Request) -> dict[str, Any]:
+        body = _workbench_body(request, session_id, optional=("grant_id", "comparison_id"))
+        _workbench_grant(request, session_id, body)
+        return application.revision_draft(
+            session_id, request_id=body["request_id"], base_revision=body["base_revision"],
+            comparison_id=body.get("comparison_id"), output_root=_output_path(request),
+        )
+
     @app.post("/v1/sessions/{session_id}/qa")
     def qa(session_id: str, request: Request) -> dict[str, Any]:
         _envelope(_body(request), mutating=False, session_id=session_id)
@@ -535,6 +699,7 @@ def create_app(
             session_id,
             output_root=_output_path(request),
             acknowledge_cleanup=bool(body.get("acknowledge_cleanup", False)),
+            review_package=body.get("review_package") is True,
         )
 
     @app.post("/v1/labelme/import")
@@ -542,7 +707,7 @@ def create_app(
         body = _envelope(_body(request), mutating=True)
         session_id = str(body.get("session_id") or "")
         document = body.get("document")
-        if not isinstance(document, dict):
+        if not isinstance(document, dict) and body.get("use_sidecar") is not True:
             raise ProtocolError("validation_failed", "document is required")
         mapping = body.get("label_mapping")
         if mapping is not None and not isinstance(mapping, dict):
@@ -550,6 +715,9 @@ def create_app(
         return application.labelme_import(
             session_id,
             document,
+            use_sidecar=body.get("use_sidecar") is True,
+            preserve_label=body.get("preserve_label") is True,
+            selected_label=body.get("selected_label"),
             label_mapping={str(key): str(value) for key, value in (mapping or {}).items()},
             decision=str(body["decision"]) if body.get("decision") is not None else None,
         )

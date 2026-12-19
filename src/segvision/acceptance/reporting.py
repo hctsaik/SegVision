@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from .observability import aggregate_outcomes, aggregate_times
+from .observability import aggregate_outcomes, aggregate_times, timing_comparable
 
 
 def strict_within_30(annotation_time_ms: float | None) -> bool:
@@ -34,7 +34,7 @@ def build_report(
     report["annotation_times_ms"] = aggregate_times(
         row["annotation_time_ms"]
         for row in rows
-        if isinstance(row.get("annotation_time_ms"), (int, float))
+        if timing_comparable(row) and isinstance(row.get("annotation_time_ms"), (int, float))
     )
     return report
 

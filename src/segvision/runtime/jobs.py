@@ -34,7 +34,8 @@ class Job:
     session_id: str
     revision: int
     kind: str
-    token: CancellationToken = field(default_factory=CancellationToken, compare=False)
+    # Equal session/revision/kind jobs are still separate submissions.
+    token: CancellationToken = field(default_factory=CancellationToken)
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +54,7 @@ class JobRunner:
         self._lock = Lock()
         self._current_revision: dict[str, int] = {}
         self._jobs: dict[str, set[Job]] = {}
+        self._running: set[Job] = set()
 
     def submit(
         self,
@@ -68,10 +70,12 @@ class JobRunner:
                 job.token.cancel()
 
         def run() -> JobResult:
-            if job.token.cancelled:
-                with self._lock:
+            with self._lock:
+                if job.token.cancelled:
                     stale = job.revision < self._current_revision.get(job.session_id, job.revision)
-                return JobResult(job, error=CancelledError(), stale=stale)
+                    self._jobs.get(job.session_id, set()).discard(job)
+                    return JobResult(job, error=CancelledError(), stale=stale)
+                self._running.add(job)
             try:
                 value = fn(job.token)
                 error = None
@@ -79,10 +83,10 @@ class JobRunner:
                 value = None
                 error = exc
             with self._lock:
+                self._running.discard(job)
                 stale = job.revision < self._current_revision.get(job.session_id, job.revision)
-            result = JobResult(job, value, error, stale)
-            with self._lock:
                 self._jobs.get(job.session_id, set()).discard(job)
+            result = JobResult(job, value, error, stale)
             # A stale result is returned to the caller for diagnostics, but is
             # never delivered to a UI callback where it could resurrect an old
             # ROI proposal.
@@ -99,6 +103,14 @@ class JobRunner:
             return result
 
         return self._executor.submit(run)
+
+    def cancel(self, job: Job) -> bool:
+        """Cancel only before execution; running calls may mutate live session state."""
+        with self._lock:
+            if job not in self._jobs.get(job.session_id, set()) or job in self._running:
+                return False
+            job.token.cancel()
+            return True
 
     def advance_revision(self, session_id: str, revision: int) -> None:
         with self._lock:

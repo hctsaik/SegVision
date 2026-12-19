@@ -5,16 +5,21 @@ from __future__ import annotations
 import datetime as _dt
 import hashlib
 import json
+import math
 import os
+import re
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 from jsonschema import Draft202012Validator
-from PIL import Image
+from jsonschema.exceptions import SchemaError
+from PIL import Image, PngImagePlugin
 
 from segvision.core.errors import InvalidMask, PersistenceError
 from segvision.core.types import CommitResult, OutcomeKind, ReviewResult
@@ -22,6 +27,40 @@ from segvision.core.types import CommitResult, OutcomeKind, ReviewResult
 
 class PersistenceFault(PersistenceError):
     pass
+
+
+class PersistenceSchemaUnavailable(PersistenceError):
+    """The authoritative persistence schema cannot be safely used."""
+
+
+_SCHEMA_SHA256 = {
+    "accepted-sidecar.schema.json": "ef7572c03e33f13b16c35ceea02721973ae11c5ce1f987e97d6b70c2a3b1c2d6",
+    "review-sidecar.schema.json": "d7d458f221cfa5537d177c56722a0b9dbf229903ed2e35106633efee3dfa7147",
+}
+_MASK_FILENAME = re.compile(r"([a-zA-Z0-9_-]{1,80})\.v[1-9][0-9]*\.png")
+_MASK_PNG_TAG = "SegVision mask export v1"
+
+
+def _schema_path(name: str) -> Path:
+    return Path(__file__).resolve().parents[3] / "openspec/changes/build-segvision-v1/acceptance" / name
+
+
+@lru_cache(maxsize=16)
+def _checked_validator(name: str, content: str) -> Draft202012Validator:
+    if hashlib.sha256(content.encode("utf-8")).hexdigest() != _SCHEMA_SHA256.get(name):
+        raise ValueError("persistence schema content does not match the pinned revision")
+    schema = json.loads(content)
+    if not isinstance(schema, dict) or schema.get("$id") != f"https://segvision.local/schemas/{name}":
+        raise ValueError("unexpected persistence schema identity")
+    Draft202012Validator.check_schema(schema)
+    return Draft202012Validator(schema)
+
+
+def _schema_validator(name: str) -> Draft202012Validator:
+    try:
+        return _checked_validator(name, _schema_path(name).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError, SchemaError) as exc:
+        raise PersistenceSchemaUnavailable("標註驗證規則缺失或損壞；請修復應用程式後重試。") from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +76,76 @@ def _sha(path: Path) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _load_verified_mask(path: Path, metadata: Mapping[str, Any]) -> np.ndarray:
+    if not path.is_file() or path.is_symlink():
+        raise PersistenceError("mask must be a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        data = stream.read()
+    if hashlib.sha256(data).hexdigest() != metadata["sha256"]:
+        raise PersistenceError("mask hash mismatch")
+    with Image.open(BytesIO(data)) as image:
+        pixels = np.asarray(image.convert("L"))
+    if pixels.shape != (metadata["height"], metadata["width"]) or np.any((pixels != 0) & (pixels != 255)):
+        raise InvalidMask("mask must match its published dimensions and binary values")
+    return pixels == 255
+
+
+def _write_mask_png(path: Path, mask: np.ndarray, filename: str) -> None:
+    info = PngImagePlugin.PngInfo()
+    info.add_text(_MASK_PNG_TAG, filename)
+    Image.fromarray(mask.astype(np.uint8) * 255).save(path, format="PNG", pnginfo=info)
+
+
+def is_generated_mask(path: Path) -> bool:
+    """Recognize app exports during auto-discovery of an already scoped path."""
+    match = _MASK_FILENAME.fullmatch(path.name)
+    if match is None:
+        return False
+    try:
+        with Image.open(path, formats=("PNG",)) as image:
+            if image.mode != "L":
+                return False
+            if image.info.get(_MASK_PNG_TAG) == path.name:
+                return True
+            size = image.size
+
+        # Older exports have no tag. Their matching sidecar must prove ownership.
+        sidecar = path.with_name(f"{match[1]}.json")
+        if sidecar.is_symlink() or not sidecar.is_file():
+            return False
+        record = json.loads(sidecar.read_text(encoding="utf-8"))
+        if not isinstance(record, dict):
+            return False
+        status = record.get("status")
+        if status == "accepted":
+            schema, output = "accepted-sidecar.schema.json", "mask"
+        elif status == "needs_review":
+            schema, output = "review-sidecar.schema.json", "draft"
+        else:
+            return False
+        if not _schema_validator(schema).is_valid(record):
+            return False
+        mask = record.get(output)
+        if mask and mask["filename"] == path.name and (mask["width"], mask["height"]) == size:
+            return mask["sha256"] == _sha(path)
+        previous = record.get("supersedes")
+        return bool(
+            status == "accepted"
+            and previous
+            and previous["mask_filename"] == path.name
+            and previous["mask_sha256"] == _sha(path)
+        )
+    except (
+        OSError,
+        ValueError,
+        SyntaxError,
+        Image.DecompressionBombError,
+        PersistenceSchemaUnavailable,
+    ):
+        return False
 
 
 def _now() -> str:
@@ -56,6 +165,38 @@ def _storage_key(key: str) -> str:
     return f"{label or 'image'}-{digest}"
 
 
+def _discontinuous_timing(provenance: Mapping[str, Any], *, accepted: bool) -> dict[str, Any] | None:
+    status = provenance.get("timing_measurement_status")
+    if status in (None, "comparable"):
+        return None
+    if status != "not_comparable_clock_discontinuity":
+        raise PersistenceError("unsupported timing measurement status")
+    first_roi = provenance.get("first_roi_locked_ns")
+    if type(first_roi) is not int or first_roi < 0:
+        raise PersistenceError("original first ROI timestamp is required")
+    if "decision_time_ms" not in provenance or provenance["decision_time_ms"] is not None:
+        raise PersistenceError("discontinuous timing requires an unknown decision time")
+    for key in ("first_valid_accept_time_ms", "annotation_time_ms"):
+        if (accepted and key not in provenance) or provenance.get(key) is not None:
+            raise PersistenceError("discontinuous timing requires unknown elapsed times")
+    timing: dict[str, Any] = {
+        "first_roi_locked_ns": first_roi,
+        "decision_time_ms": None,
+        "first_valid_accept_time_ms": None,
+        "annotation_time_ms": None,
+        "measurement_status": status,
+        "had_timeout": bool(provenance.get("had_timeout", False)),
+    }
+    if accepted:
+        if provenance.get("within_30_accept") is not False:
+            raise PersistenceError("discontinuous timing cannot claim a timed acceptance")
+        latency = provenance.get("save_latency_ms")
+        if latency is not None and (type(latency) not in (int, float) or not math.isfinite(latency) or latency < 0):
+            raise PersistenceError("save latency must be non-negative and finite")
+        timing.update({"within_30_accept": False, "save_latency_ms": latency})
+    return timing
+
+
 class AcceptedStore:
     """Writes accepted pairs with sidecar-last publication semantics."""
 
@@ -65,11 +206,13 @@ class AcceptedStore:
         *,
         review_root: str | Path | None = None,
         fault: Callable[[str], None] | None = None,
+        read_only: bool = False,
     ) -> None:
         self.root = Path(root)
-        self.root.mkdir(parents=True, exist_ok=True)
         self.review_root = Path(review_root) if review_root else self.root / "review"
-        self.review_root.mkdir(parents=True, exist_ok=True)
+        if not read_only:
+            self.root.mkdir(parents=True, exist_ok=True)
+            self.review_root.mkdir(parents=True, exist_ok=True)
         self.fault = fault
 
     def _stage(self, stage: str) -> None:
@@ -122,8 +265,9 @@ class AcceptedStore:
             prompt_history = candidate.get("prompt_points", [])
         if not isinstance(prompt_history, list):
             prompt_history = []
+        discontinuous_timing = _discontinuous_timing(p, accepted=True)
         return {
-            "schema_version": 2,
+            "schema_version": 3 if discontinuous_timing is not None else 2,
             "status": "accepted",
             "training_eligible": True,
             "acceptance_actor": actor,
@@ -205,7 +349,7 @@ class AcceptedStore:
             },
             "warnings": sorted({w.code for w in result.warnings}),
             "acknowledgements": sorted(set(result.acknowledged_warning_codes)),
-            "timing": {
+            "timing": discontinuous_timing if discontinuous_timing is not None else {
                 "first_roi_locked_ns": int(p.get("first_roi_locked_ns", 0)),
                 "first_valid_accept_time_ms": float(p.get("first_valid_accept_time_ms", 0)),
                 "annotation_time_ms": float(p.get("annotation_time_ms", 0)),
@@ -234,6 +378,36 @@ class AcceptedStore:
         key: str | None = None,
         overwrite: bool = False,
     ) -> PersistedPair:
+        key = _storage_key(key or result.image_id)
+        lock_path = self.root / f".{key}.accept.lock"
+        try:
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError as exc:
+            raise PersistenceError("此影像的標註正在儲存，或先前儲存意外中斷；請稍後重試，若問題持續請先備份並檢查輸出資料夾。") from exc
+        except OSError as exc:
+            raise PersistenceError("無法取得標註儲存鎖；請檢查輸出資料夾。") from exc
+        identity = None
+        try:
+            identity = os.fstat(lock_fd)
+            return self._save_locked(result, actor=actor, key=key, overwrite=overwrite)
+        finally:
+            try:
+                current = lock_path.lstat()
+                if identity is not None and (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino):
+                    lock_path.unlink()
+            except FileNotFoundError:
+                pass
+            finally:
+                os.close(lock_fd)
+
+    def _save_locked(
+        self,
+        result: CommitResult,
+        *,
+        actor: str,
+        key: str,
+        overwrite: bool,
+    ) -> PersistedPair:
         if result.outcome != OutcomeKind.ACCEPTED:
             raise PersistenceError("only accepted CommitResult may be saved")
         mask = np.asarray(result.full_image_mask)
@@ -244,14 +418,17 @@ class AcceptedStore:
         # only reader-visible commit marker.
         filename = self._next_mask_name(key)
         final_mask, final_sidecar = self.root / filename, self.root / f"{key}.json"
-        fd, tmp_mask_name = tempfile.mkstemp(prefix=f".{key}.", suffix=".png", dir=self.root)
+        existing = self._load_pair(final_sidecar) if final_sidecar.exists() and not final_sidecar.is_symlink() else None
+        if final_sidecar.is_symlink() or (final_sidecar.exists() and (existing is None or existing.sidecar.get("image", {}).get("image_id") != result.image_id)):
+            raise PersistenceError("既有標註資料損壞或衝突；請先備份並修復後再儲存。")
+        fd, tmp_mask_name = tempfile.mkstemp(prefix=f".{key}.", suffix=".png.tmp", dir=self.root)
         os.close(fd)
         fd, tmp_side_name = tempfile.mkstemp(prefix=f".{key}.", suffix=".json", dir=self.root)
         os.close(fd)
         tmp_mask, tmp_side = Path(tmp_mask_name), Path(tmp_side_name)
         try:
             self._stage("png_write")
-            Image.fromarray((mask.astype(np.uint8) * 255), mode="L").save(tmp_mask, format="PNG")
+            _write_mask_png(tmp_mask, mask, filename)
             self._stage("png_flush")
             with tmp_mask.open("r+b") as f:
                 os.fsync(f.fileno())
@@ -285,52 +462,98 @@ class AcceptedStore:
             raise PersistenceError(str(exc)) from exc
 
     def _validate_sidecar(self, side: dict[str, Any], mask_path: Path) -> None:
-        schema_path = (
-            Path(__file__).resolve().parents[3]
-            / "openspec/changes/build-segvision-v1/acceptance/accepted-sidecar.schema.json"
-        )
-        if schema_path.exists():
-            errors = sorted(
-                Draft202012Validator(
-                    json.loads(schema_path.read_text(encoding="utf-8"))
-                ).iter_errors(side),
-                key=lambda e: list(e.path),
-            )
-            if errors:
-                raise PersistenceError(f"sidecar schema: {errors[0].message}")
+        errors = list(_schema_validator("accepted-sidecar.schema.json").iter_errors(side))
+        if errors:
+            raise PersistenceError(f"sidecar schema: {errors[0].message}")
         if _sha(mask_path) != side["mask"]["sha256"]:
             raise PersistenceError("mask hash mismatch")
 
+    def _load_pair(self, side_path: Path) -> PersistedPair | None:
+        try:
+            if side_path.is_symlink():
+                return None
+            _schema_validator("accepted-sidecar.schema.json")
+            side = json.loads(side_path.read_text(encoding="utf-8"))
+            if not isinstance(side, dict) or side.get("status") != "accepted" or side.get("training_eligible") is not True:
+                return None
+            name = side["mask"]["filename"]
+            if not isinstance(name, str) or Path(name).name != name:
+                return None
+            mask_path = side_path.parent / name
+            if mask_path.is_symlink():
+                return None
+            if not mask_path.exists() or _sha(mask_path) != side["mask"]["sha256"]:
+                return None
+            self._validate_sidecar(side, mask_path)
+            with Image.open(mask_path) as image:
+                arr = np.asarray(image.convert("L"))
+            if arr.shape != (side["mask"]["height"], side["mask"]["width"]):
+                return None
+            if not set(np.unique(arr).tolist()) <= {0, 255}:
+                return None
+            return PersistedPair(side_path, mask_path, side)
+        except PersistenceSchemaUnavailable:
+            raise
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, PersistenceError):
+            return None
+
     def load(self) -> list[PersistedPair]:
-        result: list[PersistedPair] = []
-        for side_path in sorted(self.root.glob("*.json")):
-            try:
-                side = json.loads(side_path.read_text(encoding="utf-8"))
-                if side.get("status") != "accepted" or side.get("training_eligible") is not True:
-                    continue
-                mask_path = side_path.parent / side["mask"]["filename"]
-                if not mask_path.exists() or _sha(mask_path) != side["mask"]["sha256"]:
-                    continue
-                self._validate_sidecar(side, mask_path)
-                with Image.open(mask_path) as image:
-                    arr = np.asarray(image.convert("L"))
-                if arr.shape != (side["mask"]["height"], side["mask"]["width"]):
-                    continue
-                if not set(np.unique(arr).tolist()) <= {0, 255}:
-                    continue
-                result.append(PersistedPair(side_path, mask_path, side))
-            except (OSError, ValueError, KeyError, json.JSONDecodeError, PersistenceError):
-                continue
-        return result
+        return [pair for path in sorted(self.root.glob("*.json")) if (pair := self._load_pair(path)) is not None]
+
+    def load_for_image(self, image_id: str) -> PersistedPair | None:
+        pair = self._load_pair(self.root / f"{_storage_key(image_id)}.json")
+        if pair is None or pair.sidecar["image"]["image_id"] != image_id:
+            return None
+        return pair
 
     def load_mask(self, pair: PersistedPair) -> np.ndarray:
-        with Image.open(pair.mask_path) as image:
-            arr = np.asarray(image.convert("L"))
-        return arr == 255
+        return _load_verified_mask(pair.mask_path, pair.sidecar["mask"])
 
 
 class ReviewStore(AcceptedStore):
     """Review metadata is written under a namespace excluded by AcceptedStore.load."""
+
+    def load_for_review(self, image_id: str) -> dict[str, Any] | None:
+        if self.review_root.is_symlink():
+            return None
+        side = self.load_review(self.review_root / f"{_storage_key(image_id)}.json")
+        if side is None or side["image_id"] != image_id:
+            return None
+        return side
+
+    def load_review_mask(self, side: Mapping[str, Any]) -> np.ndarray | None:
+        draft = side["draft"]
+        if draft is None:
+            return None
+        return _load_verified_mask(self.review_root / draft["filename"], draft)
+
+    def load_review(self, side_path: Path) -> dict[str, Any] | None:
+        try:
+            if side_path.is_symlink():
+                return None
+            validator = _schema_validator("review-sidecar.schema.json")
+            side = json.loads(side_path.read_text(encoding="utf-8"))
+            if not isinstance(side, dict) or side.get("status") != "needs_review" or side.get("training_eligible") is not False:
+                return None
+            if list(validator.iter_errors(side)):
+                return None
+            draft = side.get("draft")
+            if draft is not None:
+                name = draft["filename"]
+                if not isinstance(name, str) or Path(name).name != name:
+                    return None
+                mask_path = side_path.parent / name
+                if mask_path.is_symlink():
+                    return None
+                if _sha(mask_path) != draft["sha256"]:
+                    return None
+                with Image.open(mask_path) as image:
+                    mask = np.asarray(image.convert("L"))
+                if mask.shape != (draft["height"], draft["width"]) or not set(np.unique(mask).tolist()) <= {0, 255}:
+                    return None
+            return side
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
 
     def save_review(
         self, result: ReviewResult, *, actor: str = "interactive_user", key: str | None = None
@@ -338,8 +561,13 @@ class ReviewStore(AcceptedStore):
         if actor not in {"interactive_user", "scripted_test"}:
             raise PersistenceError("invalid review actor")
         key = _storage_key(key or result.image_id)
+        target = self.review_root / f"{key}.json"
+        existing = self.load_review(target) if target.exists() and not target.is_symlink() else None
+        if target.is_symlink() or (target.exists() and (existing is None or existing.get("image_id") != result.image_id)):
+            raise PersistenceError("既有複核資料損壞或衝突；請先備份並修復後再儲存。")
+        discontinuous_timing = _discontinuous_timing(result.provenance, accepted=False)
         side = {
-            "schema_version": 1,
+            "schema_version": 2 if discontinuous_timing is not None else 1,
             "status": "needs_review",
             "training_eligible": False,
             "actor": actor,
@@ -354,7 +582,7 @@ class ReviewStore(AcceptedStore):
             "revision": result.revision,
             "reason": result.reason,
             "annotation_policy": {"policy_id": result.policy_id, "sha256": "0" * 64},
-            "timing": {
+            "timing": discontinuous_timing if discontinuous_timing is not None else {
                 "decision_time_ms": float(result.provenance.get("decision_time_ms", 0.0)),
                 "first_valid_accept_time_ms": result.provenance.get("first_valid_accept_time_ms"),
                 "annotation_time_ms": result.provenance.get("annotation_time_ms"),
@@ -381,10 +609,12 @@ class ReviewStore(AcceptedStore):
                 except (IndexError, ValueError):
                     continue
             filename = f"{key}.v{max(versions, default=0) + 1}.png"
-            fd, tmp_name = tempfile.mkstemp(prefix=f".{key}.", suffix=".png", dir=self.review_root)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{key}.", suffix=".png.tmp", dir=self.review_root
+            )
             os.close(fd)
             draft_tmp = Path(tmp_name)
-            Image.fromarray((draft.astype(np.uint8) * 255), mode="L").save(draft_tmp, format="PNG")
+            _write_mask_png(draft_tmp, draft, filename)
             with draft_tmp.open("r+b") as f:
                 os.fsync(f.fileno())
             side["draft"] = {
@@ -395,22 +625,11 @@ class ReviewStore(AcceptedStore):
                 "ancestry": result.provenance.get("ancestry", []),
                 "operations": result.provenance.get("operations", []),
             }
-        target = self.review_root / f"{key}.json"
         tmp = target.with_name(f".{target.name}.tmp")
         try:
-            schema_path = (
-                Path(__file__).resolve().parents[3]
-                / "openspec/changes/build-segvision-v1/acceptance/review-sidecar.schema.json"
-            )
-            if schema_path.exists():
-                errors = sorted(
-                    Draft202012Validator(
-                        json.loads(schema_path.read_text(encoding="utf-8"))
-                    ).iter_errors(side),
-                    key=lambda e: list(e.path),
-                )
-                if errors:
-                    raise PersistenceError(f"review sidecar schema: {errors[0].message}")
+            errors = list(_schema_validator("review-sidecar.schema.json").iter_errors(side))
+            if errors:
+                raise PersistenceError(f"review sidecar schema: {errors[0].message}")
             if draft_tmp is not None:
                 self._stage("review_draft_publish")
                 os.replace(draft_tmp, self.review_root / side["draft"]["filename"])

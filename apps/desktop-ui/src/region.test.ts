@@ -40,7 +40,7 @@ describe("region copy", () => {
         hasRoi: true,
         candidateCount: 0,
       }),
-    ).toMatch(/黃框內/);
+    ).toContain("正在依黃框產生最多 3 個遮罩");
   });
 
   it("prefers a running sidecar propose job over a local wait flag", () => {

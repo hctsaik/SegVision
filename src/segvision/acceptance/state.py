@@ -115,18 +115,14 @@ def bootstrap_state(
         }
         for t in data["tasks"]
     ]
-    from .common import maintained_tree_hash
+    from .common import source_identity
 
     state = {
         "schema_version": 1,
         "change_id": "build-segvision-v1",
         "run_id": run_id,
         "task_graph_sha256": sha256_file(gp),
-        "source": {
-            "revision": None,
-            "file_tree_sha256": maintained_tree_hash(root),
-            "dirty_paths": [],
-        },
+        "source": source_identity(root),
         "target_release_class": "engineering",
         "project_state": "in_progress",
         "tasks": tasks,
@@ -138,5 +134,11 @@ def bootstrap_state(
     out = Path(output)
     out = out if out.is_absolute() else root / out
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    try:
+        # One-time initialization must not replace existing run evidence,
+        # including when another controller creates the file concurrently.
+        with out.open("x", encoding="utf-8") as handle:
+            handle.write(json.dumps(state, indent=2, sort_keys=True) + "\n")
+    except FileExistsError as exc:
+        raise ContractValidationError("execution state already exists") from exc
     return state

@@ -27,7 +27,7 @@ Exact patch versions are pinned and recorded during implementation.
 - Non-direct SAM proposal encodes once per ROI revision; refinement is decoder-only.
 - CV direct encodes zero times and does not support point refine.
 - Candidate count is 0–3; no duplicate padding.
-- Local edit prevents model calls until undo restores a model checkpoint.
+- Local edits retain explicit pixel overrides and may be followed by decoder-only point refinement while SAM state remains available; manually touched pixels cannot be overwritten by later model output.
 - Accepted data and Needs Review are separate namespaces and eligibility states.
 - Release evidence is required; synthetic evidence cannot satisfy domain validation.
 

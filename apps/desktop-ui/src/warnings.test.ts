@@ -9,7 +9,7 @@ describe("warning presentation", () => {
 
   it("translates the work-crop warning into actionable Chinese", () => {
     expect(warningMessageZh(edgeWarning)).toContain("遮罩碰到工作區邊界");
-    expect(warningMessageZh(edgeWarning)).toContain("擴大框選");
+    expect(warningMessageZh(edgeWarning)).toContain("「擴大框」");
     expect(warningMessageZh(edgeWarning)).not.toContain("foreground");
   });
 

@@ -1,4 +1,16 @@
 export type Rect = [number, number, number, number];
+export const EDIT_CROP_EDGES = ["left", "top", "right", "bottom"] as const;
+export type EditCropEdge = (typeof EDIT_CROP_EDGES)[number];
+
+export function editCropStrip(crop: Rect, edge: EditCropEdge, coordinate: number): Rect {
+  const [left, top, right, bottom] = crop;
+  switch (edge) {
+    case "left": return [coordinate, top, left, bottom];
+    case "top": return [left, coordinate, right, top];
+    case "right": return [right, top, coordinate, bottom];
+    case "bottom": return [left, bottom, right, coordinate];
+  }
+}
 
 export interface Viewport {
   zoom: number;
@@ -141,4 +153,21 @@ export function viewportForRoi(
     panY: viewH / 2 - cy * zoom,
     dpr: 1,
   };
+}
+
+/** Both preview panes share this transform, including letterboxing in CSS pixels. */
+export function previewViewport([x0, y0, x1, y1]: Rect, size: ViewSize): Viewport {
+  const zoom = Math.min(size.width / (x1 - x0), size.height / (y1 - y0));
+  return {
+    zoom, dpr: 1,
+    panX: (size.width - (x0 + x1) * zoom) / 2,
+    panY: (size.height - (y0 + y1) * zoom) / 2,
+  };
+}
+
+/** Unlike a drag to an edge, a click on the margin must never paint an edge pixel. */
+export function previewPoint(cssX: number, cssY: number, view: Viewport, frame: Rect): [number, number] | null {
+  const x = Math.floor((cssX - view.panX) / view.zoom);
+  const y = Math.floor((cssY - view.panY) / view.zoom);
+  return x >= frame[0] && y >= frame[1] && x < frame[2] && y < frame[3] ? [x, y] : null;
 }

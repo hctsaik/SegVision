@@ -24,3 +24,14 @@ def test_direct_cv_candidate_cannot_refine():
     proposal = session.propose()
     with pytest.raises(UnsupportedOperation):
         session.refine(proposal.candidates[0].candidate_id, (15, 15), 1)
+
+
+def test_manual_only_candidate_cannot_refine_without_encoding():
+    session, backend = make_session(count=0)
+    candidate = session.begin_manual_empty()
+
+    with pytest.raises(UnsupportedOperation):
+        session.refine(candidate.candidate_id, (15, 15), 1)
+
+    assert backend.encode_calls == 0
+    assert backend.decode_calls == 0

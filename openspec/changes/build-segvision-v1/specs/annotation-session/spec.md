@@ -94,8 +94,8 @@ The session SHALL allow selection only of a current-revision candidate returned 
 |---|---:|---:|---:|
 | `sam_box`, `sam_safe_grid`, `sam_cv` | true | true | true |
 | `cv_direct` | false | true | true |
-| `manual_empty` | false | true | false |
-| non-empty `manual_edit` | false | true | true |
+| `manual_empty` | true only when it retains a SAM mask state | true | false |
+| non-empty `manual_edit` | true only when it retains a SAM mask state | true | true |
 
 #### Scenario: [SES-R005-S01] Select a current candidate
 
@@ -113,7 +113,7 @@ The session SHALL allow selection only of a current-revision candidate returned 
 
 ### Requirement: [SES-R006] Previous-state point refinement
 
-Point refinement SHALL be available only for current SAM-generated candidates. Every refinement SHALL preserve the original user box prompt, append the new human points to the complete ordered human point history, use the selected candidate's previous mask state, request exactly one output mask, and add zero encoder calls.
+Point refinement SHALL be available for current SAM candidates and for local-edit candidates that retain a current SAM mask state. Every refinement SHALL preserve the original user box prompt, append the new human points to the complete ordered human point history, use the selected candidate's previous mask state, request exactly one output mask, and add zero encoder calls.
 
 #### Scenario: [SES-R006-S01] First human point refinement
 
@@ -150,9 +150,9 @@ The first valid human point in a revision SHALL invalidate any active fusion res
 - **AND** automatic safe-grid points SHALL NOT be included as hard prompts in the refinement request
 - **AND** the original user box, human point history, and selected previous mask state SHALL remain
 
-### Requirement: [SES-R008] Terminal local-edit model lock
+### Requirement: [SES-R008] Local edits compose with SAM refinement
 
-The first brush, erase, grow, shrink, or fill-holes operation SHALL create a `manual_edit` candidate linked to its parent and SHALL lock out all further model calls until undo restores a SAM-ready checkpoint. Local mask operations SHALL act on a copy and SHALL NOT mutate their input mask.
+The first brush, erase, grow, shrink, or fill-holes operation SHALL create a manual candidate linked to its parent. When the candidate retains a SAM mask state, the user SHALL be able to alternate local edits and point refinement. Locally touched pixels SHALL remain explicit foreground or background overrides across later refinement, except that a new prompt SHALL take precedence at its exact pixel. Local mask operations SHALL act on a copy and SHALL NOT mutate their input mask.
 
 #### Scenario: [SES-R008-S01] Begin local editing from a model candidate
 
@@ -161,7 +161,14 @@ The first brush, erase, grow, shrink, or fill-holes operation SHALL create a `ma
 - **THEN** the session SHALL create a `manual_edit` candidate with the SAM candidate as `parent_candidate_id`
 - **AND** the new candidate SHALL retain the parent's generator provenance
 - **AND** no encode or decode call SHALL occur
-- **AND** point refinement SHALL become unsupported
+- **AND** `can_refine` SHALL remain true while the SAM mask state is retained
+
+#### Scenario: [SES-R008-S04] Refine after brush without losing the brush edit
+- **GIVEN** a `manual_edit` candidate derived from a SAM candidate
+- **WHEN** the caller refines a point elsewhere in the crop
+- **THEN** the session SHALL decode from the selected candidate's previous SAM state without another encode
+- **AND** pixels touched by prior local edits SHALL keep their manually assigned values
+- **AND** pixels outside those edits SHALL use the new SAM result
 
 #### Scenario: [SES-R008-S02] One-pixel grow and shrink
 

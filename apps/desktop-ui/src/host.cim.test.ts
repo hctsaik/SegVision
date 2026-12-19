@@ -85,11 +85,14 @@ describe("CIM folder picker", () => {
   });
 
   it("uses the public same-origin NativeApp proxy with the launch secret in a header", async () => {
-    const dataset = "C:\\資料\\capsule";
-    const output = "C:\\輸出\\annotations";
+    const datasetGrant = "hostgrant_dataset";
+    const outputGrant = "hostgrant_output";
     const launchSecret = "nativeapp-test-secret";
-    const folders = [dataset, output];
-    const chooseFile = vi.fn(async () => ({ canceled: false, paths: [folders.shift() ?? ""] }));
+    const folders = [
+      { grant_id: datasetGrant, display_name: "圖片" },
+      { grant_id: outputGrant, display_name: "標註輸出" },
+    ];
+    const chooseFile = vi.fn(async () => ({ canceled: false, ...folders.shift() }));
     const hostWindow = window as unknown as {
       cimHost?: { chooseFile: typeof chooseFile };
       NATIVEAPP_LOCAL_API?: string;
@@ -116,13 +119,14 @@ describe("CIM folder picker", () => {
     try {
       const host = createNativeAppHost(launchSecret);
       await expect(host.pickerOpenFolder("dataset")).resolves.toEqual({
-        grant_id: "dataset",
-        display_name: "capsule",
+        grant_id: datasetGrant,
+        display_name: "圖片",
       });
       await expect(host.pickerOpenFolder("output")).resolves.toEqual({
-        grant_id: "output",
-        display_name: "annotations",
+        grant_id: outputGrant,
+        display_name: "標註輸出",
       });
+      await host.datasetsOpen(datasetGrant);
       await host.datasetsWorkStatus!("dataset-1");
       await host.engineHealth();
 
@@ -133,8 +137,11 @@ describe("CIM folder picker", () => {
       expect(String(statusCall?.[0])).not.toContain(launchSecret);
       const headers = statusCall?.[1]?.headers as Record<string, string>;
       expect(headers["X-SegVision-Launch-Secret"]).toBe(launchSecret);
-      expect(headers["X-SegVision-Resolved-Path"]).toBe(encodeHostPathHeader(dataset));
-      expect(headers["X-SegVision-Output-Path"]).toBe(encodeHostPathHeader(output));
+      const openCall = fetchMock.mock.calls.find(([input]) => String(input).endsWith("/v1/datasets/open"));
+      expect(JSON.parse(String(openCall?.[1]?.body))).toMatchObject({ grant_id: datasetGrant });
+      expect(headers["X-SegVision-Resolved-Path"]).toBeUndefined();
+      expect(headers["X-SegVision-Output-Path"]).toBeUndefined();
+      expect(headers["X-SegVision-Output-Grant"]).toBe(outputGrant);
     } finally {
       vi.unstubAllGlobals();
       if (previous.cimHost === undefined) delete hostWindow.cimHost;
