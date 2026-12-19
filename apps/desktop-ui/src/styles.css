@@ -162,6 +162,12 @@ html, body, #root {
 .workspace-folder-placeholder, .workspace-notice { color: var(--text-muted); }
 .workspace-notice { flex: 1 0 195px; }
 
+.label-choice { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; font-size: 12px; }
+.label-choice select { min-width: 96px; max-width: min(240px, 100%); min-height: 28px; }
+.label-choice[data-pending=true] { color: #784400; font-weight: 700; }
+.label-choice[data-pending=true] select { background: #fffae7; border: 2px solid #b86a00; border-radius: 5px; }
+.two-point-box-note .cancel-pending-roi { pointer-events: auto; font: inherit; color: inherit; background: transparent; border: 0; text-decoration: underline; cursor: pointer; }
+
 .handoff-hint { flex: 1 1 0; min-width: 0; }
 
 @media (max-width: 740px) {

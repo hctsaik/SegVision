@@ -342,7 +342,9 @@ function Workspace({ client }: { client: HostClient }) {
       target.focus({preventScroll:true});
     }
   }
-  const [labelChoice, setLabelChoice] = useState<{ sessionId: string; document: Record<string, unknown> | null; choices: string[] } | null>(null);
+  const [labelChoice, setLabelChoice] = useState<{ sessionId: string; document: Record<string, unknown> | null; choices: string[];
+    pendingRoi?: Rect; importing?: boolean;
+  } | null>(null);
   const [labelmePreview, setLabelmePreview] = useState<Record<string, unknown> | null>(null);
   const [labelmeCleanupAcknowledged, setLabelmeCleanupAcknowledged] = useState(false);
   const [labelmePreviewCandidate, setLabelmePreviewCandidate] = useState<string | null>(null);
@@ -787,7 +789,14 @@ function Workspace({ client }: { client: HostClient }) {
     const current = useViewStore.getState().snapshot;
     if (!current?.controls.roi) return;
     if (labelChoice?.sessionId === current.protocol_session_id) {
-      setUiError("請先選擇要編輯的標註類別，再使用 SAM 框選。");
+      if (annotationHandoff.current?.sessionId === current.protocol_session_id) {
+        if (!labelChoice.importing) {
+          setUiError(null);
+          setLabelChoice({ ...labelChoice, pendingRoi: [roi[0], roi[1], roi[2], roi[3]] });
+        }
+      } else {
+        setUiError("請先選擇要編輯的標註類別，再使用 SAM 框選。");
+      }
       return;
     }
     const classId = current.class_id || useViewStore.getState().items.find(
@@ -1452,7 +1461,8 @@ function Workspace({ client }: { client: HostClient }) {
     const current = useViewStore.getState().snapshot;
     if (!current || !client.labelmeImport || returningAnnotation.current) return;
     const previousChoice = labelChoice?.sessionId === current.protocol_session_id ? labelChoice : null;
-    setLabelChoice(null);
+    if (previousChoice?.importing) return;
+    if (previousChoice) setLabelChoice({ ...previousChoice, importing: true });
     setUiError(null);
     try {
       const result = await client.labelmeImport(
@@ -1464,14 +1474,23 @@ function Workspace({ client }: { client: HostClient }) {
       );
       if (useViewStore.getState().snapshot?.protocol_session_id !== current.protocol_session_id) return;
       if (Array.isArray(result.choose_label)) {
-        setLabelChoice({ sessionId: current.protocol_session_id, document, choices: result.choose_label.map(String) });
+        setLabelChoice({ sessionId: current.protocol_session_id, document, choices: result.choose_label.map(String),
+          pendingRoi: previousChoice?.pendingRoi });
         return;
       }
-      if (result.snapshot) applySnapshot(result.snapshot as Snapshot);
-      if (annotationHandoff.current && result.snapshot) {
-        annotationHandoff.current.originalCandidate = (result.snapshot as Snapshot).selected_candidate_id ?? null;
+      const imported = result.snapshot as Snapshot | undefined;
+      if (!imported || imported.protocol_session_id !== current.protocol_session_id) {
+        throw new Error("無法套用標註，請重新選擇類別。");
+      }
+      const task = annotationHandoff.current;
+      if (task?.sessionId === current.protocol_session_id) {
+        task.originalCandidate = imported.selected_candidate_id ?? null;
+        // Reuse the one-shot handoff prompt only after the chosen class is bound.
+        if (previousChoice?.pendingRoi) task.prompt = previousChoice.pendingRoi;
         setTool("roi");
       }
+      applySnapshot(imported);
+      setLabelChoice(null);
       setSaveNote("LabelMe 標註已匯入為可編輯草稿。");
       setLabelmeReplaceDraft(false);
     } catch (error) {
@@ -1589,6 +1608,8 @@ function Workspace({ client }: { client: HostClient }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [exploring,localEditor,client, engine, items, filteredItems, currentItemId, outputGrantId, statusFilter, itemSearch, setTool, dirtyNavigation, reopenedMaskStatus, actionsOpen, cutoutPreviewOpen, confirmedWarnings, reviewReason, qa.result?.blocking]);
 
+  const handoffChoice = activeAnnotation && labelChoice && labelChoice.sessionId === snapshot?.protocol_session_id
+    ? labelChoice : null;
   const displayedError = uiError ?? (snapshot?.last_error ? operatorMessage(snapshot.last_error) : null);
   const workflow = snapshot?.workflow_state ?? "NONE";
   const displayedCompute = computePhaseFromJob(computePhase, snapshot?.job);
@@ -1806,16 +1827,16 @@ function Workspace({ client }: { client: HostClient }) {
               </button>
               <button type="button" className="btn header-btn" data-testid="cancel-annotation"
                 title="取消交接並保留原標註"
-                disabled={returningMask || displayedCompute !== "idle" || isNativeAppJobActive(snapshot?.job?.status)}
+                disabled={returningMask || handoffChoice?.importing || displayedCompute !== "idle" || isNativeAppJobActive(snapshot?.job?.status)}
                 onClick={cancelAnnotationHandoff}>取消交接</button>
               {snapshot?.selected_candidate_id && snapshot.selected_candidate_id === annotationHandoff.current?.originalCandidate &&
                 <span className="muted-line handoff-hint" data-testid="handoff-sam-hint">{fromBox && !fromViewer ? (displayedCompute !== "idle" ? "正在用 Annotation 選取框產生遮罩…" : "可重新框選或用畫筆修正，確認後再儲存並返回。") : fromViewer ? (displayedCompute !== "idle" ? "正在依選取框產生遮罩…" : "可重新框選或用畫筆修正，返回後再決定是否接受。") : "儲存會取代選取的物件，取消會保留原標註。"}</span>}
             </>}
-            {labelChoice && labelChoice.sessionId === snapshot?.protocol_session_id && <label>
-              選擇要編輯與匯出的類別
-              <select aria-label="選擇要編輯與匯出的類別" value="" onChange={event => {
+            {labelChoice && labelChoice.sessionId === snapshot?.protocol_session_id && <label className="label-choice" data-pending={!!handoffChoice?.pendingRoi}>
+              {handoffChoice?.pendingRoi ? "已保留黃框，選類別產生遮罩" : "選擇要編輯與匯出的類別"}
+              <select aria-label="選擇要編輯與匯出的類別" disabled={labelChoice.importing || returningMask} value="" onChange={event => {
                 if (event.target.value) void importLabelMe(labelChoice.document, event.target.value);
-              }}><option value="">選擇類別</option>{labelChoice.choices.map(name => <option key={name} value={name}>{name}</option>)}</select>
+              }}><option value="">{labelChoice.importing ? "載入中…" : "選擇類別"}</option>{labelChoice.choices.map(name => <option key={name} value={name}>{name}</option>)}</select>
             </label>}
           {folderNotice ? <span className="workspace-notice" role="status">{folderNotice}</span> : null}
         </div>
@@ -1986,7 +2007,10 @@ function Workspace({ client }: { client: HostClient }) {
           onQuickCheck={client.sessionsQa ? setQuick : undefined}
           issueRect={qa.current && panel === "check" ? focusRect : null}
           handoff={activeAnnotation}
-          readOnly={isFinalized(snapshot)}
+          readOnly={isFinalized(snapshot) || !!handoffChoice?.importing}
+          pendingRoi={handoffChoice?.pendingRoi}
+          onCancelPendingRoi={handoffChoice?.pendingRoi && !handoffChoice.importing
+            ? () => setLabelChoice({ ...handoffChoice, pendingRoi: undefined }) : undefined}
           handoffImportState={activeAnnotation && annotationHandoff.current?.originalCandidate && !annotationHandoff.current.samStarted
             ? snapshot?.selected_candidate_id === annotationHandoff.current.originalCandidate ? "untouched" : "edited"
             : undefined}
@@ -2014,7 +2038,9 @@ function Workspace({ client }: { client: HostClient }) {
           } : undefined}
           onAssetError={showAssetError}
           computePhase={displayedCompute}
-          statusText={(displayedCompute === "idle" ? reopenedMaskStatus : null) ?? regionStatus({
+          statusText={handoffChoice ? (handoffChoice.importing ? "正在載入選取的類別…"
+            : handoffChoice.pendingRoi ? "已保留黃框。請在上方選擇類別，SAM 會依照黃框產生遮罩。"
+            : "可先點兩個對角框選，再選擇要編輯的類別。") : (displayedCompute === "idle" ? reopenedMaskStatus : null) ?? regionStatus({
             hasImage: Boolean(imageUrl),
             workflow,
             dinoOn: dinoPrototype,

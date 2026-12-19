@@ -113,6 +113,71 @@ describe("App", () => {
     expect(screen.queryByLabelText("選擇要編輯與匯出的類別")).not.toBeInTheDocument();
   });
 
+  it.each(["retry", "cancel"])("retains a two-click handoff box until class selection (%s)", async (action) => {
+    const parent = { postMessage: vi.fn() };
+    vi.stubGlobal("parent", parent);
+    vi.stubGlobal("cimHost", { chooseFile: vi.fn() });
+    vi.stubGlobal("NATIVEAPP_LOCAL_API", "");
+    vi.stubGlobal("Image", class extends EventTarget {
+      naturalWidth = 32; naturalHeight = 24; complete = true; src = "";
+    });
+    useViewStore.setState({ snapshot: null, datasetId: null, outputGrantId: null, items: [], currentItemId: null, uiError: null });
+    const opened = snap({ protocol_session_id: "two-point", workflow_state: "IMAGE_OPEN", revision: 0,
+      candidates: [], selected_candidate_id: null, controls: { roi: true },
+      assets: { source_image: "source", thumbnail: null, mask: null } });
+    const client = host(opened);
+    client.openAnnotationHandoff = vi.fn(async () => ({ dataset_id: "task-dataset",
+      item: { item_id: "task-item", image_id: "part", display_name: "part.png", class_id: "part" },
+      snapshot: opened, choose_label: ["scratch", "dent"] }));
+    const imported = snap({ protocol_session_id: "two-point", class_id: "dent", revision: 3,
+      selected_candidate_id: "imported", controls: { roi: true }, assets: opened.assets });
+    client.labelmeImport = vi.fn().mockResolvedValue({ snapshot: imported });
+    client.sessionsLockRoi = vi.fn(async () => ({ ...imported, revision: 4, selected_candidate_id: "sam" }));
+    render(<App host={client} />);
+    await act(async () => window.dispatchEvent(new MessageEvent("message", {
+      source: parent as unknown as Window, origin: "null", data: {
+        type: "NATIVEAPP_SEGMENTATION_TASK", taskId: "a".repeat(32), name: "part.png",
+        image: new Blob(["part"], { type: "image/png" }), annotation: { shapes: [] },
+      },
+    })));
+    const canvas = screen.getByTestId("annotation-canvas");
+    await waitFor(() => expect(canvas).toHaveAttribute("data-image-width", "32"));
+    act(() => useViewStore.getState().setViewport({ zoom: 1, panX: 0, panY: 0, dpr: 1 }));
+    const tap = (x: number, y: number) => {
+      for (const type of ["pointerdown", "pointerup"]) {
+        fireEvent(canvas, new MouseEvent(type, { bubbles: true, clientX: x, clientY: y, button: 0 }));
+      }
+    };
+    tap(18, 15);
+    expect(screen.getByTestId("two-point-corner-1")).toBeVisible();
+    tap(4, 5);
+    expect(screen.getByTestId("region-badge")).toHaveTextContent("15×11");
+    expect(screen.getByTestId("two-point-box-instruction")).toHaveTextContent("選擇類別");
+    expect(client.sessionsLockRoi).not.toHaveBeenCalled();
+    const select = screen.getByLabelText("選擇要編輯與匯出的類別");
+    if (action === "retry") {
+      vi.mocked(client.labelmeImport).mockRejectedValueOnce(new Error("匯入失敗"));
+      await userEvent.selectOptions(select, "scratch");
+      expect(await screen.findByRole("alert")).toHaveTextContent("匯入失敗");
+      expect(screen.getByTestId("region-badge")).toHaveTextContent("15×11");
+      expect(client.sessionsLockRoi).not.toHaveBeenCalled();
+      tap(2, 3);
+      tap(17, 12);
+      expect(screen.getByTestId("region-badge")).toHaveTextContent("16×10");
+    } else {
+      fireEvent.keyDown(canvas, {key:"Escape"});
+      expect(screen.queryByTestId("region-badge")).toBeNull();
+    }
+    await userEvent.selectOptions(screen.getByLabelText("選擇要編輯與匯出的類別"), "dent");
+    await waitFor(() => expect(useViewStore.getState().snapshot?.class_id).toBe("dent"));
+    if (action === "retry") {
+      await waitFor(() => expect(client.sessionsLockRoi).toHaveBeenCalledWith("two-point", 3, "dent", [2,3,18,13], null));
+    }
+    expect(client.sessionsLockRoi).toHaveBeenCalledTimes(action === "retry" ? 1 : 0);
+    expect(client.sessionsAccept).not.toHaveBeenCalled();
+    expect(parent.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({type:"NATIVEAPP_SEGMENTATION_RETURN"}),"*");
+  });
+
   it.each(["CV Image Viewer", "Annotation"])("uses the %s rectangle once and waits for an explicit return", async (sender) => {
     const parent = { postMessage: vi.fn() };
     vi.stubGlobal("parent", parent);

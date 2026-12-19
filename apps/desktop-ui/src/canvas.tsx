@@ -287,6 +287,8 @@ export function AnnotationCanvas(props: {
   issueRect?: Rect | null;
   onQuickCheck?: (result: {key: string; count: number}) => void;
   handoffImportState?: "untouched" | "edited";
+  pendingRoi?: Rect;
+  onCancelPendingRoi?: () => void;
   onRoi: (rect: [number, number, number, number]) => void;
   onExpandRoi?: () => void;
   onExtendEditEdge?: (edge: EditCropEdge, coordinate: number) => Promise<Rect | null>;
@@ -367,7 +369,7 @@ export function AnnotationCanvas(props: {
   const fitImage = useViewStore((s) => s.fitImage);
   const frameRoi = useViewStore((s) => s.frameRoi);
   const actualSize = useViewStore((s) => s.actualSize);
-  const userRoi = snapshot?.user_roi_full;
+  const userRoi = props.pendingRoi ?? snapshot?.user_roi_full;
   const workCrop = snapshot?.crop_rect_full;
   const editableCrop = workCrop?.length === 4 ? workCrop as Rect : null;
   const identity = useViewStore(reviewIdentity);
@@ -830,6 +832,7 @@ export function AnnotationCanvas(props: {
           !(event.target instanceof Element && event.target.closest('input,textarea,select,[contenteditable=true]'))) {
         if (activePointerId.current !== null) cancelPointerGesture();
         else if (inspecting) setMode("overlay");
+        else if (props.onCancelPendingRoi) props.onCancelPendingRoi();
         else if (pendingLock) setPendingLock(null);
         else if (focused) useViewStore.getState().toggleObjectFocus(null);
         else if (concentration) useViewStore.getState().toggleConcentration();
@@ -891,7 +894,7 @@ export function AnnotationCanvas(props: {
       window.removeEventListener("blur", onBlur);
     };
   }, [actualSize, fitImage, frameRoi, props.readOnly, setTool, setViewport, focused, concentration,
-    mode, mask, imageSize, lockedForeground, lockedBackground, editableCrop, pendingLock, lockKey]);
+    mode, mask, imageSize, lockedForeground, lockedBackground, editableCrop, pendingLock, lockKey, props.onCancelPendingRoi]);
 
   function focusObject() {
     const state = useViewStore.getState();
@@ -948,6 +951,7 @@ export function AnnotationCanvas(props: {
     const clickX = e.clientX - rect.left;
     const clickY = e.clientY - rect.top;
     const view = useViewStore.getState().viewport;
+    props.onCancelPendingRoi?.();
     let anchor = img;
     let corner: TwoPointCorner | null = null;
     if (boxTool === "edit-region" && twoPointFirst && twoPointOpposite) {
@@ -1151,7 +1155,7 @@ export function AnnotationCanvas(props: {
       title: "按 H 切換平移，或按住 Option / Alt 拖曳",
     },
   ];
-  const focusRect = snapshot?.user_roi_full ?? null;
+  const focusRect = userRoi ?? null;
   const focusCss = focusRect ? imageToCss(focusRect[0], focusRect[1], viewport) : null;
   const computing = Boolean(props.computePhase && props.computePhase !== "idle");
   const badge = focusRect
@@ -1345,6 +1349,7 @@ export function AnnotationCanvas(props: {
                 }
                 if ((item.id === "roi" || item.id === "edit-region") &&
                     !(tool === "pan" && previousPanTool.current === item.id)) {
+                  props.onCancelPendingRoi?.();
                   // Clicking the mode button again starts a fresh pair of
                   // corners, which is also the escape hatch after a bad box.
                   setTwoPointFirst(null);
@@ -1383,6 +1388,10 @@ export function AnnotationCanvas(props: {
               : tool === "roi"
               ? twoPointFirst
                 ? "第一個角已選，縮放或平移後可再點對角；Esc 取消"
+                : props.pendingRoi ? (props.onCancelPendingRoi
+                  ? <>黃框已保留，請在上方選擇類別。<button type="button" className="cancel-pending-roi"
+                      onClick={props.onCancelPendingRoi}>取消框選 (Esc)</button></>
+                  : "正在載入選取的類別…")
                 : canExtendCrop && mask ? "拖藍色箭頭保留遮罩，延伸後只能手修。"
                 : "拖曳建立搜尋範圍。也可先點第一個角，再點對角"
               : twoPointOpposite
@@ -1692,7 +1701,7 @@ export function AnnotationCanvas(props: {
             style={{ left: Math.max(8, focusCss.x), top: Math.max(8,
               canExtendCrop && editableCrop ? editableCrop[1] * viewport.zoom + viewport.panY - 32 : focusCss.y - 22) }}
           >
-            {canExtendCrop && mask ? "搜尋範圍" : badge}
+            {props.pendingRoi ? "待選類別" : canExtendCrop && mask ? "搜尋範圍" : badge}
             {` · ${Math.max(0, focusRect[2] - focusRect[0])}×${Math.max(0, focusRect[3] - focusRect[1])}`}
           </div>
         ) : null}
