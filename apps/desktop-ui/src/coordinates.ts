@@ -171,3 +171,16 @@ export function previewPoint(cssX: number, cssY: number, view: Viewport, frame: 
   const y = Math.floor((cssY - view.panY) / view.zoom);
   return x >= frame[0] && y >= frame[1] && x < frame[2] && y < frame[3] ? [x, y] : null;
 }
+
+/** Half-open full-image bounds. Keep the centre exact, including single-pixel masks. */
+export function foregroundViewport(bounds: Rect | null, size: ViewSize): Viewport | null {
+  if (!bounds) return null;
+  const [left, top, right, bottom] = bounds;
+  if (right <= left || bottom <= top) return null;
+  const zoom = clampZoom(Math.min(size.width / (right - left), size.height / (bottom - top)) / 1.16);
+  return {
+    zoom, dpr: 1,
+    panX: (size.width - (left + right) * zoom) / 2,
+    panY: (size.height - (top + bottom) * zoom) / 2,
+  };
+}

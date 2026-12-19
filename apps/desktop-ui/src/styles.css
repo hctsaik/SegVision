@@ -79,8 +79,8 @@ html, body, #root {
 
 .app {
   display: grid;
-  --rail-width: clamp(140px, 18vw, 232px);
-  --inspector-width: clamp(156px, 22vw, 278px);
+  --rail-width: clamp(154px, 14vw, 210px);
+  --inspector-width: clamp(196px, 20vw, 268px);
   grid-template-columns: var(--rail-width) minmax(0, 1fr) var(--inspector-width);
   grid-template-rows: auto minmax(0, 1fr);
   height: 100%;
@@ -161,6 +161,18 @@ html, body, #root {
 
 .workspace-folder-placeholder, .workspace-notice { color: var(--text-muted); }
 .workspace-notice { flex: 1 0 195px; }
+
+.handoff-hint { flex: 1 1 0; min-width: 0; }
+
+@media (max-width: 740px) {
+  /* Keep the explanation available to assistive tech and on the buttons. */
+  .handoff-hint { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
+}
+
+@media (max-width: 480px) {
+  /* Both actions stay visible. The primary button already names the source. */
+  .workspace-folders[data-handoff="true"] .workspace-folder { display: none; }
+}
 
 .header-right {
   margin-inline-start: auto;
@@ -1230,3 +1242,42 @@ input[type="checkbox"] {
 .actions-dialog input {font:inherit;padding:7px;min-width:0;}
 .save-bar-editing .save-bar-copy { flex:1 1 160px; }
 .save-bar-editing .save-bar-copy > p {white-space:nowrap; text-overflow:ellipsis; overflow:hidden;}
+
+/* Maximise inside the host workspace and preserve the original sidebar settings. */
+.app.app.app[data-concentrate=true] { grid-template-columns:minmax(0,1fr); }
+.app[data-concentrate=true] > :is(.inspector,.rail) { display:none; }
+.viewer[data-peeking=true] .viewer-stage > :not([data-testid="annotation-canvas"]) { visibility:hidden; }
+.viewer .focus-hint {pointer-events:auto;cursor:pointer;}
+.btn.viewer-fit[aria-pressed=true] { background:#eaf1fd; border-color:var(--accent); color:var(--accent); }
+.shortcut-guide { border:1px solid var(--border); border-radius:12px; width:min(370px,90vw); color:var(--text); }
+.shortcut-guide::backdrop {background:#13294870}
+.shortcut-guide header,.shortcut-guide dl>div {display:flex; align-items:center; justify-content:space-between; gap:10px;}
+.shortcut-guide header {font-weight:700;}
+.shortcut-guide dl>div {padding:6px; font-size:13px; border-bottom:1px solid var(--border);}
+.shortcut-guide dd {margin:0;}
+.inspector-body[data-priority="edit"] > [data-panel="edit"],
+.inspector-body[data-priority="check"] > [data-panel="check"] {order:-1; margin-top:0; border-top:0; padding-top:0;}
+.panel-options {display:flex; flex-wrap:wrap; padding:4px 8px;gap:6px;}
+.panel-options .btn,.candidate-heading+.btn.thumbnail-toggle {text-align:center;flex:1;line-height:1.3;margin:0;min-height:24px;padding:4px;font-size:11px;height:auto;}
+.panel-options .btn[aria-pressed=true] {background:#eaf1fd; border-color:var(--accent); color:var(--accent);}
+.panel-brush .panel-options {padding:0 0 6px;}
+.btn.thumbnail-toggle {margin-bottom:6px !important;}
+.candidate {grid-template-columns:14px minmax(64px,1.5fr) minmax(56px,1fr); gap:6px;}
+.candidate .candidate-thumb {width:100%;height:auto;aspect-ratio:15/11;}
+.candidate-thumb.original {filter:none;background:repeating-conic-gradient(#e2e9f2 0 25%,#fff 0 50%) 0/14px 14px;}
+.viewer-tools.floating-tools {z-index:9;width:min(74px,100%);overflow:auto;gap:3px;scrollbar-width:thin;}
+.floating-tools > * {flex:none;}
+.dock-controls {position:sticky;top:0;display:flex;gap:2px;}
+.dock-controls button,.dock-options button,.overlay-legend button {font:600 12px/1.25 var(--font-ui);cursor:pointer;color:var(--text);border:1px solid var(--border);border-radius:5px;min-height:24px;background:#ffffffef;}
+.dock-controls button {flex:1;}
+.dock-controls button.dock-handle {touch-action:none;cursor:move;font-size:16px;}
+.dock-options {display:grid;gap:2px;}
+.floating-tools[data-near-right=true] ~ .overlay-legend {right:88px;}
+.overlay-legend button {align-self:end;min-height:19px;pointer-events:auto;border:0;color:var(--text-muted);}
+.overlay-legend[data-compact=true] {padding:2px 4px;}
+.overlay-legend[data-compact=true] > span {display:none;}
+@media (max-height:780px) {
+  .viewer-tools.floating-tools {gap:2px;}
+  .floating-tools .tool-chip {min-height:24px;height:24px;}
+  .viewer-chrome {gap:5px;}
+}

@@ -1,6 +1,8 @@
 export type NativeAppCloseStatus = {
   busy: boolean;
   draftDirty: boolean;
+  batchBusy?: boolean;
+  temporary?: boolean;
 };
 
 type ClosePromptWindow = Window & {
@@ -56,7 +58,9 @@ export function installNativeAppClosePrompt(
             ? "目前的 SegVision 標註草稿尚未保存。按「確定」會先保存草稿再關閉；若保存失敗，App 會保持開啟。\n\n要保存並關閉嗎？"
             : "請確認 SegVision 的標註與覆核內容已保存。取消會讓 App 繼續執行。\n\n仍要關閉 SegVision 嗎？";
 
-        if (targetWindow.confirm(message) === true) {
+        const warning = status.batchBusy || status.temporary
+          ? "關閉將停止批次並清除未採用的暫存建議。\n\n" : "";
+        if (targetWindow.confirm(warning + message) === true) {
           if (status.draftDirty && !status.busy) {
             allow = flushDraft ? await flushDraft() : false;
             if (!allow) {

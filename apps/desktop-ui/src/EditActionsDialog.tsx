@@ -5,12 +5,14 @@ import type { ViewSize } from "./coordinates";
 export function EditActions({
   crop,
   size,
+  onCommand,
   reasonFor,
   onRun,
   onClose,
 }: {
   crop?: number[] | null;
   size: ViewSize | null;
+  onCommand?:()=>void;
   reasonFor: (id: Action) => string | undefined;
   onRun: (id: Action, coordinate?: number) => void;
   onClose: () => void;
@@ -59,6 +61,7 @@ export function EditActions({
     >
       <div className="candidate-heading">
         <strong>本機動作</strong>
+        {onCommand && <button className="btn" type="button" onClick={onCommand}>指令預覽</button>}
         <button className="btn" onClick={onClose}>
           取消
         </button>

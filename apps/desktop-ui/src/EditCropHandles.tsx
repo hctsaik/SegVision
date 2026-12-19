@@ -7,7 +7,8 @@ const ARROWS: Record<EditCropEdge, string> = { left: "←", top: "↑", right: "
 type EdgePosition = { edge: EditCropEdge; coordinate: number };
 type EdgeDrag = EdgePosition & { pointerId: number; startPosition: number };
 
-export function EditCropHandles({ crop, imageSize, viewport, viewSize, onApply, onCancel }: {
+export function EditCropHandles({ crop, imageSize, viewport, viewSize, onApply, onCancel, inline = false }: {
+  inline?: boolean;
   crop: Rect;
   imageSize: { width: number; height: number };
   viewport: Viewport;
@@ -31,6 +32,7 @@ export function EditCropHandles({ crop, imageSize, viewport, viewSize, onApply, 
     // toolbar or canvas still has focus when a drag is in progress.
     const cancel = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing || submitting.current || document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return;
+      if (inline && !drag.current && !draft) return;
       event.preventDefault();
       event.stopPropagation();
       drag.current = null;
@@ -39,7 +41,7 @@ export function EditCropHandles({ crop, imageSize, viewport, viewSize, onApply, 
     };
     window.addEventListener("keydown", cancel, true);
     return () => window.removeEventListener("keydown", cancel, true);
-  }, [onCancel]);
+  }, [onCancel, inline, draft]);
 
   async function apply(edge: EditCropEdge, coordinate: number, original: number) {
     if (submitting.current || coordinate === original) return;
@@ -56,10 +58,10 @@ export function EditCropHandles({ crop, imageSize, viewport, viewSize, onApply, 
 
   return (
     <>
-      <div className="two-point-box-note" role="status">
+      {(!inline || draft) && <div className="two-point-box-note" role="status">
         {draft ? `向${LABELS[draft.edge]}增加 ${Math.abs(draft.coordinate - crop[EDIT_CROP_EDGES.indexOf(draft.edge)])} px，邊界 ${draft.coordinate}。` : "向外拖曳藍框任一邊。"}
         放開保留遮罩，改用畫筆補新增範圍，SAM 加點將停用。Esc 取消。
-      </div>
+      </div>}
       {preview ? (
         <div className="edit-crop-preview" data-edge={draft?.edge} aria-hidden="true" style={{
           left: imageToCss(preview[0], preview[1], viewport).x,
@@ -75,6 +77,8 @@ export function EditCropHandles({ crop, imageSize, viewport, viewSize, onApply, 
         const current = draft?.edge === edge ? draft.coordinate : original;
         const horizontal = edge === "left" || edge === "right";
         const position = horizontal ? imageToCss(current, centerY, viewport) : imageToCss(centerX, current, viewport);
+        if (inline && !draft && (position.x < 0 || position.x > viewSize.width ||
+            position.y < 0 || position.y > viewSize.height)) return null;
         const min = Math.min(original, limit);
         const max = Math.max(original, limit);
         const clamp = (value: number) => Math.max(min, Math.min(max, value));
@@ -88,6 +92,7 @@ export function EditCropHandles({ crop, imageSize, viewport, viewSize, onApply, 
             role="slider"
             tabIndex={0}
             className="edit-crop-handle"
+            data-inline={inline && !draft}
             data-testid={`extend-edit-edge-${edge}`}
             aria-label={`向${LABELS[edge]}延伸工作區`}
             aria-orientation={horizontal ? "horizontal" : "vertical"}
@@ -96,7 +101,7 @@ export function EditCropHandles({ crop, imageSize, viewport, viewSize, onApply, 
             aria-valuenow={current}
             aria-valuetext={`延伸 ${Math.abs(current - original)} 像素`}
             aria-disabled={applying}
-            title={`向${LABELS[edge]}拖曳藍框。也可用方向鍵調整，再按 Enter。`}
+            title={`向${LABELS[edge]}拖曳藍框保留遮罩，延伸後只能手修。可用方向鍵調整，再按 Enter。`}
             style={{
               left: Math.max(24, Math.min(viewSize.width - 24, position.x)),
               top: Math.max(12, Math.min(viewSize.height - 12, position.y)),

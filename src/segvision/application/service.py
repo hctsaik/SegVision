@@ -54,6 +54,10 @@ from .datasets import (
     read_item_image,
 )
 from .errors import ProtocolError, map_exception
+from .explorer import Explorer, identity
+from .local_edits import LocalPlan, clear_local
+from .local_proposals import LocalJob
+from .lookahead import ImageLookahead
 from .protocol import EVENT_KINDS, PROTOCOL_VERSION, event_validator
 from .workbench import Comparison, comparison_query, require_new_destination, revision_source
 
@@ -106,6 +110,10 @@ class DesktopSession:
     comparison_query: str | None = None
     comparison_tokens: tuple[str, ...] = ()
     prototype_status: dict[str, Any] | None = None
+    local_plan: LocalPlan | None = None
+    local_job: LocalJob | None = None
+    local_timer: threading.Timer | None = field(default=None, repr=False, compare=False)
+    local_requests: dict[str, bytes] = field(default_factory=dict)
     pending_repair: PendingRepair | None = None
     repair_requests: dict[str, tuple[str, int]] = field(default_factory=dict)
     mutation_lock: Any = field(default_factory=threading.Lock, repr=False, compare=False)
@@ -171,6 +179,7 @@ class DesktopApplication:
         self._lazy_real = bool(lazy_real)
         self._real_ready = threading.Event()
         self.assets = AssetStore()
+        self._lookahead = ImageLookahead()
         self.jobs = JobRunner(max_workers=1)
         self._lock = threading.RLock()
         if lazy_real:
@@ -191,6 +200,8 @@ class DesktopApplication:
             self.engine = SegVisionEngine(self.backend)
             self._real_ready.set()
         self._datasets: dict[str, Dataset] = {}
+        self._batch_workspaces: dict[str, Any] = {}
+        self._dataset_explorers: dict[str, Explorer] = {}
         self._dataset_grants: dict[str, str] = {}
         self._sessions: dict[str, DesktopSession] = {}
         self._idempotency: dict[tuple[str, str], dict[str, Any]] = {}
@@ -296,6 +307,7 @@ class DesktopApplication:
         return self._idempotency.get((session_id, request_id))
 
     def _clear_repair(self, sess: DesktopSession) -> None:
+        clear_local(self, sess)
         if sess.pending_repair is not None:
             self.assets.discard(sess.pending_repair.token)
             sess.pending_repair = None
@@ -388,6 +400,13 @@ class DesktopApplication:
         if not resolved_path:
             raise ProtocolError("unauthorized", "host must resolve the dataset grant")
         ds = open_dataset(resolved_path, grant_id=grant_id)
+        self._lookahead.clear()
+        old_workspace = self._batch_workspaces.pop(ds.dataset_id, None)
+        if old_workspace is not None:
+            old_workspace.close()
+        old_explorer = self._dataset_explorers.pop(ds.dataset_id, None)
+        if old_explorer is not None:
+            old_explorer.clear()
         self._datasets[ds.dataset_id] = ds
         self._dataset_grants[ds.dataset_id] = grant_id
         self._labels_by_dataset[ds.dataset_id] = ds.labels
@@ -472,11 +491,31 @@ class DesktopApplication:
                 raise
 
     def _remove_annotation_dataset(self, dataset_id: str) -> None:
+        explorer = self._dataset_explorers.pop(dataset_id, None)
+        if explorer is not None:
+            explorer.clear()
         self._datasets.pop(dataset_id, None)
         self._dataset_grants.pop(dataset_id, None)
         self._labels_by_dataset.pop(dataset_id, None)
         self._draft_stores.pop(dataset_id, None)
         self._output_roots.pop(dataset_id, None)
+
+    def dataset_explorer(self, ds: Dataset) -> Explorer:
+        """One thumbnail budget for legacy lists and the full explorer."""
+        with self._lock:
+            grant = self._dataset_grants[ds.dataset_id]
+            root_identity = identity(ds.root)[:2]
+
+            def check() -> None:
+                if (self._datasets.get(ds.dataset_id) is not ds
+                        or self._dataset_grants.get(ds.dataset_id) != grant
+                        or identity(ds.root)[:2] != root_identity):
+                    raise ProtocolError("unauthorized", "資料集授權已失效。")
+
+            check()
+            if ds.dataset_id not in self._dataset_explorers:
+                self._dataset_explorers[ds.dataset_id] = Explorer(ds, self.assets, check=check)
+            return self._dataset_explorers[ds.dataset_id]
 
     def list_items(self, dataset_id: str, *, cursor: str | None = None, limit: int = 32) -> dict[str, Any]:
         ds = self._datasets.get(dataset_id)
@@ -489,16 +528,22 @@ class DesktopApplication:
         start = int(cursor or 0)
         page = ds.items[start : start + limit]
         items = []
+        explorer = self.dataset_explorer(ds)
         for item in page:
-            gold = read_gold(item)
-            rgb = read_item_image(item)
-            thumb = self.assets.put_rgb(
-                rgb, session_id=f"dataset:{ds.dataset_id}", revision=0, kind="thumbnail"
-            )
+            try:
+                thumb = explorer.thumbnail(item)
+            except ProtocolError as exc:
+                if exc.code == "unauthorized":
+                    raise
+                thumb = None
+            try:
+                gold = read_gold(item)
+            except (OSError, ValueError, Image.DecompressionBombError):
+                gold = None
             gold_token = None
             if gold is not None:
                 gold_token = self.assets.put_mask(
-                    gold, session_id=f"dataset:{ds.dataset_id}", revision=0
+                    gold, session_id=f"dataset:{ds.dataset_id}", revision=0, check=explorer.check
                 )
             items.append(
                 {
@@ -527,10 +572,15 @@ class DesktopApplication:
         item = next((i for i in ds.items if i.item_id == item_id), None)
         if item is None:
             raise ProtocolError("not_found", "item not found")
-        status = next(record for record in self.work_status(dataset_id, output_root=output_root)["items"] if record["item_id"] == item_id)
+        records = self.work_status(dataset_id, output_root=output_root)["items"]
+        index = next(i for i, record in enumerate(records) if record["item_id"] == item_id)
+        status = records[index]
         if status["status"] == "conflict-or-corrupt":
             raise ProtocolError("validation_failed", "既有標註資料損壞或衝突；請先備份並修復後重試。")
-        image = read_item_image(item)
+        check = self.dataset_explorer(ds).check
+        image = self._lookahead.take(ds, item, check)
+        if image is None:
+            image = read_item_image(item)
         sid = uuid.uuid4().hex
         sess = DesktopSession(sid, dataset_id, item, image, item.class_id,
                               dataset_grant=self._dataset_grants[dataset_id])
@@ -548,6 +598,11 @@ class DesktopApplication:
             snap = self.snapshot(sid)
         self._remember(sid, request_id, snap)
         self._idempotency[("create", request_id)] = snap
+        # The UI still chooses the actual next item using its filters and draft guards.
+        for i in range(index + 1, len(records)):
+            if records[i]["status"] in {"unstarted", "draft"}:
+                self._lookahead.prepare(ds, ds.items[i], check)
+                break
         return snap
 
     def _load_saved_annotation(self, sess: DesktopSession, output_root: str) -> tuple[str, np.ndarray | None] | None:
@@ -1889,7 +1944,9 @@ class DesktopApplication:
         records: list[dict[str, Any]] = []
         counts = {key: 0 for key in ("unstarted", "draft", "accepted", "needs-review", "save-failed", "conflict-or-corrupt")}
         for item in ds.items:
-            drafts = self._draft_store_for_dataset(ds).inspect(dataset_id=dataset_id, item_id=item.item_id)
+            draft_dir = ds.root / "drafts" / DraftStore._safe_key(dataset_id) / DraftStore._safe_key(item.item_id)
+            drafts = (self._draft_store_for_dataset(ds).inspect(dataset_id=dataset_id, item_id=item.item_id)
+                      if draft_dir.exists() or draft_dir.is_symlink() else [])
             valid_draft = any(bool(d.get("valid")) for d in drafts)
             has_invalid = any(not bool(d.get("valid")) for d in drafts)
             if has_invalid or item.image_id in corrupt_ids:

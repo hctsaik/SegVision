@@ -46,7 +46,9 @@ export const OPERATIONS = [
   "sessions.repair_preview",
   "sessions.repair_apply",
   "sessions.compare_masks",
-  "sessions.revision_draft"
+  "sessions.revision_draft",
+  "sessions.local_edits",
+  "datasets.workspace"
 ] as const;
 export type OperationName = (typeof OPERATIONS)[number];
 export const ERROR_CODES = [
@@ -123,5 +125,7 @@ export const ROUTES: Record<OperationName, { method: string; path: string }> = {
   "sessions.repair_preview": { method: "POST", path: "/v1/sessions/{session_id}/repair-preview" },
   "sessions.repair_apply": { method: "POST", path: "/v1/sessions/{session_id}/repair-apply" },
   "sessions.compare_masks": { method: "POST", path: "/v1/sessions/{session_id}/compare-masks" },
-  "sessions.revision_draft": { method: "POST", path: "/v1/sessions/{session_id}/revision-draft" }
+  "sessions.revision_draft": { method: "POST", path: "/v1/sessions/{session_id}/revision-draft" },
+  "sessions.local_edits": { method: "POST", path: "/v1/sessions/{session_id}/local-edits" },
+  "datasets.workspace": { method: "POST", path: "/v1/datasets/{dataset_id}/workspace" }
 };

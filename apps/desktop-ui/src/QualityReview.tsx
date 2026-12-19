@@ -89,11 +89,13 @@ export function useQualityReview(
     setSelection(issue ? issueId(issue) : null);
     focus(issue?.bbox?.length === 4 ? ([...issue.bbox] as Rect) : null);
   }
-  function advance(keep = false) {
+  function advance(keep = false, direction: 1 | -1 = 1) {
     const skip = keep && current && !kept.includes(issueId(current)) ? [...kept, issueId(current)] : kept;
     setKept(skip);
-    const start = current ? issues.indexOf(current) + 1 : 0;
-    select(issues.slice(start).find((issue) => !skip.includes(issueId(issue))));
+    const ordered = direction === 1 ? issues : [...issues].reverse();
+    const start = current ? ordered.indexOf(current) + 1 : 0;
+    select([...ordered.slice(start), ...ordered.slice(0, start)]
+      .find((issue) => !skip.includes(issueId(issue))));
   }
   async function preview() {
     if (
@@ -224,6 +226,9 @@ export function QualityPanel({
                 <button className="btn" disabled={!current || change?.busy} onClick={() => qa.advance(true)}>
                   保留原樣
                 </button>
+                <button className="btn" disabled={change?.busy} onClick={() => qa.advance(false, -1)}>
+                  上一處
+                </button>
                 <button className="btn" disabled={change?.busy} onClick={() => qa.advance()}>
                   下一處
                 </button>
@@ -231,6 +236,9 @@ export function QualityPanel({
                   全圖確認
                 </button>
               </div>
+              {current && <div className="issue-position" role="status">
+                第 {issues.indexOf(current) + 1} / {issues.length} 處 · {current.message}
+              </div>}
               <ul data-testid={compact ? "compare-issues" : "qa-issues"} className="warning-list">
                 {issues.slice(0, limit).map((issue) => (
                   <li key={issueId(issue)}>
@@ -254,7 +262,7 @@ export function QualityPanel({
               )}
             </>
           )}
-          {current && <div className="muted-line">{current.message}</div>}
+
           {current?.action && current.issue_id && qa.canRepair && !change?.preview ? (
             <button
               data-testid="preview-repair"

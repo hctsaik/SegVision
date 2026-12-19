@@ -151,27 +151,36 @@ def analyze_mask(
             {"fraction": foreground / (h * w)},
             "前景幾乎覆蓋整張影像，請確認範圍。",
         )
-    if foreground and (
-        value[0, :].any() or value[-1, :].any() or value[:, 0].any() or value[:, -1].any()
-    ):
-        issue(
-            "IMAGE_BOUNDARY_CONTACT",
-            "advisory",
-            [0, 0, w, h],
-            {"pixels": foreground},
-            "前景接觸影像邊界。",
-        )
-    if crop_rect is not None:
-        x0, y0, x1, y1 = crop_rect
+    def boundary_contacts(code: str, rect: tuple[int, int, int, int], name: str) -> None:
+        x0, y0, x1, y1 = rect
         crop = value[y0:y1, x0:x1]
-        if crop.size and (crop[0].any() or crop[-1].any() or crop[:, 0].any() or crop[:, -1].any()):
-            issue(
-                "CROP_BOUNDARY_CONTACT",
-                "advisory",
-                list(crop_rect),
-                {"crop_rect": list(crop_rect)},
-                "前景接觸工作框邊界。",
-            )
+        if not crop.size:
+            return
+        # One target per touched side, in full-image half-open coordinates.
+        # Avoid duplicate targets when contact is limited to a corner.
+        seen: set[tuple[int, ...]] = set()
+        for side, line, horizontal, fixed in (
+            ("上", crop[0], True, y0), ("下", crop[-1], True, y1 - 1),
+            ("左", crop[:, 0], False, x0), ("右", crop[:, -1], False, x1 - 1),
+        ):
+            indices = np.flatnonzero(line)
+            if not len(indices):
+                continue
+            start, end = int(indices[0]), int(indices[-1]) + 1
+            bounds = ((x0 + start, fixed, x0 + end, fixed + 1) if horizontal
+                      else (fixed, y0 + start, fixed + 1, y0 + end))
+            if bounds in seen:
+                continue
+            seen.add(bounds)
+            measured: dict[str, Any] = {"pixels": len(indices), "side": side}
+            if code == "CROP_BOUNDARY_CONTACT":
+                measured["crop_rect"] = list(rect)
+            issue(code, "advisory", list(bounds), measured, f"前景接觸{name}{side}緣，請檢查是否漏切。")
+
+    if foreground:
+        boundary_contacts("IMAGE_BOUNDARY_CONTACT", (0, 0, w, h), "影像")
+        if crop_rect is not None:
+            boundary_contacts("CROP_BOUNDARY_CONTACT", crop_rect, "工作框")
     messages = {
         "TINY_COMPONENT": "發現非常小的孤立區塊。",
         "ENCLOSED_HOLE": "遮罩內含封閉孔洞，請確認是否為刻意保留。",

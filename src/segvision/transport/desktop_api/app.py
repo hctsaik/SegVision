@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 import threading
+import time
 from collections.abc import Iterator
 from typing import Any
 from urllib.parse import unquote
@@ -217,7 +219,7 @@ def create_app(
 
     @app.get("/v1/health")
     def health() -> dict[str, Any]:
-        return application.health()
+        return {**application.health(), "workbench": ["local_edits", "workspace"]}
 
     @app.get("/v1/events")
     def events(request: Request) -> StreamingResponse:
@@ -630,6 +632,67 @@ def create_app(
         if not body.get("grant_id") and not path:
             raise ProtocolError("unauthorized", "需要目前資料夾的授權。")
         application.require_dataset_grant(session_id, body.get("grant_id"), path)
+
+    @app.post("/v1/sessions/{session_id}/local-edits")
+    def local_edits(session_id: str, request: Request) -> dict[str, Any]:
+        body = _envelope(_body(request), mutating=True, session_id=session_id).copy()
+        _workbench_grant(request, session_id, body)
+        for key in ("protocol_version", "session_id", "grant_id"):
+            body.pop(key, None)
+        if not isinstance(body.get("op"), str) or body["op"] not in {
+            "preview", "apply", "cancel", "propose", "poll",
+        } or type(body["base_revision"]) is not int:
+            raise ProtocolError("validation_failed", "無效的修補請求。")
+        from segvision.application.local_edits import dispatch
+
+        return dispatch(application, session_id, body)
+
+    # The managed adapter can resolve one output grant per request. Bind
+    # the independent export grant once, then consume it with the source grant.
+    destinations: dict[str, tuple[float, str, str, str, str]] = {}
+    destination_lock = threading.Lock()
+
+    @app.post("/v1/datasets/{dataset_id}/workspace")
+    def dataset_workspace(dataset_id: str, request: Request) -> dict[str, Any]:
+        body = _envelope(_body(request), mutating=True).copy()
+        body.pop("protocol_version", None)
+        grant = body.get("grant_id")
+        if not isinstance(grant, str) or not grant or application._dataset_grants.get(dataset_id) != grant:
+            raise ProtocolError("unauthorized", "資料集授權不符。")
+        root = _require_host_path(request) if request.headers.get(PATH_HEADER) else None
+        if root:
+            application.validate_dataset_grant(grant, root)
+        op = body.get("op")
+        if (not isinstance(op, str) or op not in {
+            "query", "thumbnail", "destination", "plan", "start", "progress",
+            "pause", "resume", "retry", "cancel", "suggestions", "adopt", "discard", "close",
+        } or type(body.get("base_revision")) is not int or body["base_revision"] < 0
+                or set(body).intersection({"path", "output_root", "destination_root", "dataset_root"})):
+            raise ProtocolError("validation_failed", "資料集操作或版本無效。")
+        output = _output_path(request)
+        if body.get("output_grant_id") and not output:
+            raise ProtocolError("unauthorized", "輸出授權失效。")
+        destination = None
+        now = time.monotonic()
+        with destination_lock:
+            for key in [k for k, record in destinations.items() if record[0] <= now]:
+                del destinations[key]
+            if op == "destination":
+                dest = body.get("output_grant_id")
+                if not output or not isinstance(dest, str) or not dest or len(destinations) >= 32:
+                    raise ProtocolError("unauthorized", "請重新選擇獨立匯出資料夾。")
+                ticket = secrets.token_urlsafe(24)
+                destinations[ticket] = (now + 30, dataset_id, grant, dest, output)
+                return {"ticket": ticket}
+            if body.get("destination_grant_id") or "ticket" in body:
+                binding = destinations.pop(str(body.pop("ticket", "")), None)
+                if not binding or binding[1:4] != (dataset_id, grant, body.get("destination_grant_id")):
+                    raise ProtocolError("unauthorized", "匯出授權已失效。")
+                destination = binding[4]
+        from segvision.application.batch import dispatch
+
+        return dispatch(application, dataset_id, body, dataset_root=root,
+                        output_root=output, destination_root=destination)
 
     @app.post("/v1/sessions/{session_id}/repair-preview")
     def repair_preview(session_id: str, request: Request) -> dict[str, Any]:

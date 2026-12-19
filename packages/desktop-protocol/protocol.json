@@ -305,6 +305,18 @@
       "method": "POST",
       "path": "/v1/sessions/{session_id}/revision-draft",
       "mutating": true
+    },
+    {
+      "name": "sessions.local_edits",
+      "path": "/v1/sessions/{session_id}/local-edits",
+      "method": "POST",
+      "mutating": true
+    },
+    {
+      "name": "datasets.workspace",
+      "path": "/v1/datasets/{dataset_id}/workspace",
+      "method": "POST",
+      "mutating": true
     }
   ]
 }

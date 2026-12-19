@@ -8,6 +8,7 @@ import time
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from copy import copy
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
@@ -49,6 +50,7 @@ from .geometry import (
     validate_roi,
     work_crop_edge_warning,
 )
+from .local_selection import Difference, bounds
 from .mask_ops import brush, connected_component, erase, fill_holes, grow, shrink
 from .policy import DEFAULT_POLICY, AnnotationPolicy
 from .recipe import CVRecipe
@@ -936,6 +938,84 @@ class AnnotationSession:
         staged._redo = self._redo.copy()
         staged.events = self.events.copy()
         return staged
+
+    def validate_local_difference(
+        self, change: Difference, *, clip_rect: Sequence[object] | None = None,
+    ) -> CropContext:
+        """Check every changed source pixel before extending a manual crop."""
+        self._ensure_open()
+        active = self.selected_candidate
+        before = self.full_image_mask()
+        if active is None or not active.can_local_edit or self._accepted or before is None:
+            raise UnsupportedOperation("請先選取可編輯的遮罩。")
+        if any(a.dtype != bool or a.shape != before.shape for a in (change.add, change.remove)):
+            raise UnsupportedOperation("差異圖尺寸或格式不符。")
+        if np.any(change.add & before) or np.any(change.remove & ~before):
+            raise UnsupportedOperation("來源像素已改變，請重新預覽。")
+        touched = change.add | change.remove
+        if bounds(touched) != change.bbox or not ((before | change.add) & ~change.remove).any():
+            raise UnsupportedOperation("差異範圍無效或會清空前景。")
+        context = restore_work_crop(
+            before.shape, self.context.user_roi_full,
+            change.new_bounds(self.context.crop_rect_full),
+        )
+        blocked = self._locked_foreground | self._locked_background
+        x, y, u, v = self.context.crop_rect_full
+        blocked[y:v, x:u] |= self._manual_override_mask
+        for p in self._human_points:
+            if (change.add if not p.label else change.remove)[p.y, p.x]:
+                blocked[p.y, p.x] = True
+        if clip_rect is not None:
+            x, y, u, v = validate_roi(clip_rect, before.shape)
+            blocked[:y] = blocked[v:] = True
+            blocked[:, :x] = blocked[:, u:] = True
+        blocked &= touched
+        if blocked.any():
+            y, x = divmod(int(blocked.argmax()), blocked.shape[1])
+            raise UnsupportedOperation(
+                f"有 {int(blocked.sum())} 個像素超出限制或與手修、鎖定、提示點衝突，"
+                f"第一處在 ({x}, {y})。請調整選區。"
+            )
+        return context
+
+    def apply_local_difference(
+        self, change: Difference, *, action: str, clip_rect: Sequence[object] | None = None,
+    ) -> Candidate:
+        """Publish the entire signed edit as one checkpoint, including crop growth."""
+        context = self.validate_local_difference(change, clip_rect=clip_rect)
+        parent = self.selected_candidate
+        before = self.full_image_mask()
+        assert parent is not None and before is not None
+        old = self.context
+        x, y, u, v = context.crop_rect_full
+        touched = (change.add | change.remove)[y:v, x:u]
+        updated = ((before | change.add) & ~change.remove)[y:v, x:u]
+        staged = self.stage_local_edit()
+        staged._snapshot()
+        if context.crop_rect_full != old.crop_rect_full:
+            staged.context = context
+            # Existing revisions identify ROI encodings. Same-geometry edits
+            # retain their encoding and are distinguished by candidate ID.
+            staged.revision += 1
+            if staged._encoded is not None:
+                staged._retired_encoding = staged._encoded
+            staged._encoded = staged._encoded_fingerprint = staged._model_mask = None
+            staged._pass_base_candidate_id = None
+            staged._manual_override_mask = reconstruct_full_mask(
+                self._manual_override_mask, old
+            )[y:v, x:u].copy()
+            staged._manual_override_values = reconstruct_full_mask(
+                self._manual_override_values, old
+            )[y:v, x:u].copy()
+            parent = replace(parent, can_refine=False, _mask_state=None)
+        result = staged._publish_local_edit(parent, updated, touched, "local_repair", {
+            "action": action, "added": change.added, "removed": change.removed,
+            "previous_crop_rect_full": list(old.crop_rect_full),
+            "crop_rect_full": list(context.crop_rect_full),
+            "selection_sha256": _mask_fingerprint(change.add | change.remove),
+        })
+        self.__dict__.update(vars(staged))
+        return result
 
     def validate_repair(
         self, selected: np.ndarray, target: bool, *, clip_rect: Sequence[object] | None = None,

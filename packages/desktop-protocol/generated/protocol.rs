@@ -46,7 +46,9 @@ pub const OPERATIONS: &[&str] = &[
     "sessions.repair_preview",
     "sessions.repair_apply",
     "sessions.compare_masks",
-    "sessions.revision_draft"
+    "sessions.revision_draft",
+    "sessions.local_edits",
+    "datasets.workspace"
 ];
 pub const ERROR_CODES: &[&str] = &[
     "protocol_version_mismatch",

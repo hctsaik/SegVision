@@ -598,6 +598,15 @@ def test_nativeapp_public_same_origin_web_host_reaches_visible_segmentation_flow
             expect(page.get_by_test_id("draft-status")).to_contain_text("已自動儲存", timeout=30_000)
             page.get_by_test_id("choose-output").click()
             expect(page.get_by_test_id("output-grant")).to_be_visible()
+            # The real CPU model can touch the crop edge on this fixture. Exercise
+            # the explicit review gate as scripted_test before testing lock retry.
+            if use_real_model and restored_snap["warnings"]:
+                assert {w["code"] for w in restored_snap["warnings"]} == {
+                    "TOUCHES_WORK_CROP_EDGE"
+                }
+                expect(page.get_by_test_id("save-bar-accept")).to_be_disabled()
+                page.get_by_test_id("confirm-mask-warnings").check()
+                expect(page.get_by_test_id("save-bar-accept")).to_be_enabled()
             # Simulate another save holding the output-key lock.  The UI must
             # preserve the candidate and permit the same user action to retry.
             accept_lock = output / ".part.accept.lock"

@@ -7,6 +7,8 @@ import {
   actualSizeViewport,
   fitContainViewport,
   viewportForRoi,
+  foregroundViewport,
+  preserveViewCenter,
   type Rect,
   type ViewSize,
   type Viewport,
@@ -29,7 +31,15 @@ export const DEFAULT_CLASS_ID = "Defect";
 export const BRUSH_RADII = [0, 1, 2] as const;
 export type ViewIntent = "fit" | "roi" | "free";
 
+type Bookmark = { viewport: Viewport; viewSize: ViewSize };
 type ViewState = {
+  concentration: (Bookmark & { objectBookmark: Bookmark | null }) | null;
+  objectBookmark: Bookmark | null;
+  toggleConcentration: () => void;
+  toggleObjectFocus: (bounds: Rect | null) => void;
+  edgeSnap: boolean;
+  magnifier: boolean;
+
   snapshot: Snapshot | null;
   viewport: Viewport;
   viewSize: ViewSize;
@@ -78,6 +88,30 @@ function withDpr(viewport: Viewport, dpr: number): Viewport {
 }
 
 export const useViewStore = create<ViewState>((set) => ({
+  concentration: null,
+  objectBookmark: null,
+  edgeSnap: false,
+  magnifier: false,
+  toggleConcentration: () => set(({ concentration, objectBookmark, viewport, viewSize }) => {
+    if (!concentration) return { concentration: { objectBookmark, viewport, viewSize } };
+    return {
+      concentration: null, objectBookmark: concentration.objectBookmark, viewIntent: "free",
+      viewport: withDpr(preserveViewCenter(concentration.viewport, concentration.viewSize, viewSize), viewport.dpr),
+    };
+  }),
+  toggleObjectFocus: (bounds) => set(({ objectBookmark, concentration, viewport, viewSize }) => {
+    const next = objectBookmark
+      ? preserveViewCenter(objectBookmark.viewport, objectBookmark.viewSize, viewSize)
+      : foregroundViewport(bounds, viewSize);
+    if (!next) return {};
+    return {
+      // Dismissing focus also removes it from a later concentration restore.
+      ...(objectBookmark && concentration?.objectBookmark === objectBookmark
+        ? { concentration: { ...objectBookmark, objectBookmark: null } } : {}),
+      objectBookmark: objectBookmark ? null : { viewport, viewSize },
+      viewport: withDpr(next, viewport.dpr), viewIntent: "free",
+    };
+  }),
   snapshot: null,
   viewport: DEFAULT_VIEWPORT,
   viewSize: { width: CANVAS_VIEW_WIDTH, height: CANVAS_VIEW_HEIGHT },
@@ -108,6 +142,8 @@ export const useViewStore = create<ViewState>((set) => ({
         (point, index) => (point.point_id ?? `prompt-${index}`) === state.selectedPromptId,
       );
       return {
+        ...(state.snapshot?.protocol_session_id !== snapshot.protocol_session_id
+          ? { concentration: null, objectBookmark: null } : {}),
         snapshot: {
           ...snapshot,
           persist: snapshot.persist
@@ -154,7 +190,7 @@ export const useViewStore = create<ViewState>((set) => ({
       ),
     })),
   setDataset: (grantId, datasetId, items, datasetItemCount) =>
-    set({ grantId, datasetId, datasetItemCount, items, currentItemId: null, snapshot: null }),
+    set({ grantId, datasetId, datasetItemCount, items, currentItemId: null, snapshot: null, objectBookmark: null, concentration: null }),
   appendDatasetItems: (items) =>
     set((state) => {
       const seen = new Set(state.items.map((item) => item.item_id));
@@ -176,7 +212,7 @@ export const useViewStore = create<ViewState>((set) => ({
       };
     }),
   setOutputGrant: (outputGrantId, outputDisplayName) => set({ outputGrantId, outputDisplayName }),
-  beginItem: (currentItemId) => set({ currentItemId, snapshot: null }),
+  beginItem: (currentItemId) => set({ currentItemId, snapshot: null, objectBookmark: null, concentration: null }),
   setCurrentItemId: (currentItemId) => set({ currentItemId }),
   setUiError: (uiError) => set({ uiError }),
   setReuseLastRoi: (reuseLastRoi) => set({ reuseLastRoi }),

@@ -12,6 +12,58 @@ security:
 tags:
   - name: control
 paths:
+  /v1/sessions/{session_id}/local-edits:
+    post:
+      operationId: sessions.local_edits
+      tags: [control]
+      parameters:
+        - {name: session_id, in: path, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [request_id, base_revision, op, grant_id]
+              properties:
+                op: {type: string, enum: [preview, apply, cancel, propose, poll]}
+                request_id: {type: string, minLength: 1}
+                base_revision: {type: integer, minimum: 0}
+                grant_id: {type: string, minLength: 1}
+      responses:
+        "200":
+          description: Versioned operation result with opaque resource identifiers
+          content:
+            application/json:
+              schema: {type: object}
+        default:
+          $ref: "#/components/responses/Error"
+  /v1/datasets/{dataset_id}/workspace:
+    post:
+      operationId: datasets.workspace
+      tags: [control]
+      parameters:
+        - {name: dataset_id, in: path, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [request_id, base_revision, op, grant_id]
+              properties:
+                op: {type: string, enum: [query, thumbnail, destination, plan, start, progress, pause, resume, retry, cancel, suggestions, adopt, discard, close]}
+                request_id: {type: string, minLength: 1}
+                base_revision: {type: integer, minimum: 0}
+                grant_id: {type: string, minLength: 1}
+      responses:
+        "200":
+          description: Versioned operation result with opaque resource identifiers
+          content:
+            application/json:
+              schema: {type: object}
+        default:
+          $ref: "#/components/responses/Error"
   /v1/sessions/{session_id}/repair-preview:
     post:
       operationId: sessions.repair_preview

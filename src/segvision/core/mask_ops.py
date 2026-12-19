@@ -170,3 +170,15 @@ def enclosed_components4(mask: np.ndarray) -> Iterator[list[PixelRun]]:
     for runs in components4(~arr):
         if not any(y in (0, h - 1) or a == 0 or b == w for y, a, b in runs):
             yield runs
+
+
+def majority3(mask: np.ndarray) -> np.ndarray:
+    """One synchronous 3x3 majority step, with a false image exterior."""
+    source = _mask(mask)
+    h, w = source.shape
+    padded = np.pad(source, 1)
+    count = np.zeros(source.shape, dtype=np.uint8)
+    for dy in range(3):
+        for dx in range(3):
+            count += padded[dy:dy+h,dx:dx+w]
+    return count >= 5

@@ -320,6 +320,16 @@ class AnnotationController:
         self.state = WorkflowState.LOCAL_EDITING
         return c
 
+    def apply_local_difference(self, **kwargs: Any) -> Candidate:
+        if self.state not in (
+            WorkflowState.PROPOSAL_READY, WorkflowState.REFINED_READY,
+            WorkflowState.LOCAL_EDITING, WorkflowState.MANUAL_EMPTY,
+        ):
+            raise InvalidTransition("目前的狀態無法套用局部修改。")
+        candidate = self.session.apply_local_difference(**kwargs)
+        self.state = WorkflowState.LOCAL_EDITING
+        return candidate
+
     def apply_repair(self, **kwargs: Any) -> Candidate:
         if self.state not in (
             WorkflowState.PROPOSAL_READY, WorkflowState.REFINED_READY,

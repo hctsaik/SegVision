@@ -103,6 +103,7 @@ export function regionStatus(input: {
   computePhase: ComputePhase;
   hasRoi: boolean;
   candidateCount: number;
+  handoff?: boolean;
   prototype?: {
     teacher?: boolean;
     matched?: boolean;
@@ -126,7 +127,13 @@ export function regionStatus(input: {
     return "已找到相似區域，正在依黃框產生遮罩。";
   }
   if (input.candidateCount > 0) {
-    return "粉紅＝切割結果 · 黃框＝搜尋範圍。按 1–3 比較。空白鍵儲存。";
+    if (input.handoff) {
+      return input.candidateCount > 1
+        ? `按 1–${input.candidateCount} 比較遮罩，確認後點上方「儲存並返回」。`
+        : "檢查遮罩，需要時用畫筆或擦除修正，再點上方「儲存並返回」。";
+    }
+    const compare = input.candidateCount > 1 ? `按 1–${input.candidateCount} 比較。` : "";
+    return `粉紅＝切割結果 · 黃框＝搜尋範圍。${compare}空白鍵儲存。`;
   }
   if (input.workflow === "IMAGE_OPEN" && input.prototype?.abstained) {
     return "沒找到相似區域。請在缺陷周圍拖曳或點兩個角建立黃框。";

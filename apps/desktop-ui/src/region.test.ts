@@ -9,6 +9,14 @@ import {
 } from "./region";
 
 describe("region copy", () => {
+  it("only suggests Space for folder saves and names the available handoff choices", () => {
+    const ready = { hasImage: true, workflow: "PROPOSAL_READY", dinoOn: false,
+      computePhase: "idle" as const, hasRoi: true, candidateCount: 2 };
+    expect(regionStatus(ready)).toContain("空白鍵儲存");
+    expect(regionStatus({ ...ready, handoff: true })).toContain("1–2 比較遮罩");
+    expect(regionStatus({ ...ready, handoff: true, candidateCount: 1 })).not.toContain("比較");
+  });
+
   it("labels SAM box candidates as computed in the drawn region", () => {
     expect(candidateSourceLabel("sam_box")).toBe("來自黃框");
     expect(workflowLabel("PROPOSAL_READY")).toBe("請選遮罩");

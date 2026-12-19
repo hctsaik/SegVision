@@ -37,6 +37,8 @@ pub const ALLOWED_COMMANDS: &[&str] = &[
     "sessions_qa",
     "sessions_repair_preview",
     "sessions_repair_apply",
+    "sessions_local_edits",
+    "datasets_workspace",
     "sessions_compare_masks",
     "sessions_revision_draft",
 
@@ -720,6 +722,23 @@ fn sessions_revision_draft(
         }))), &headers)
 }
 
+fn workspace_proxy(state: &AppState, path: &str, payload: Value) -> Result<Value, String> {
+    let grant = payload["grant_id"].as_str().ok_or("grant_invalid")?;
+    let mut headers = output_headers(state, payload["output_grant_id"].as_str(), false)?;
+    headers.push(("X-SegVision-Resolved-Path", resolved_path(state, grant, "dataset")?));
+    proxy(state, "POST", path, Some(envelope(payload)), &headers)
+}
+
+#[tauri::command]
+fn sessions_local_edits(state: State<AppState>, session_id: String, payload: Value) -> Result<Value, String> {
+    workspace_proxy(&state, &format!("/v1/sessions/{session_id}/local-edits"), payload)
+}
+
+#[tauri::command]
+fn datasets_workspace(state: State<AppState>, dataset_id: String, payload: Value) -> Result<Value, String> {
+    workspace_proxy(&state, &format!("/v1/datasets/{dataset_id}/workspace"), payload)
+}
+
 #[tauri::command]
 fn sessions_qa(state: State<AppState>, session_id: String) -> Result<Value, String> {
     proxy(
@@ -1153,6 +1172,8 @@ pub fn run() {
             sessions_qa,
             sessions_repair_preview,
             sessions_repair_apply,
+            sessions_local_edits,
+            datasets_workspace,
             sessions_compare_masks,
             sessions_revision_draft,
 

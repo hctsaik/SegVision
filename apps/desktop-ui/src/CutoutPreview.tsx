@@ -1,3 +1,6 @@
+import { cleanKey } from "./shortcuts";
+import { BrushAids, BrushLoupe } from "./BrushLoupe";
+import { brushPoint } from "./edgeSnap";
 import {
   useEffect,
   useId,
@@ -33,6 +36,7 @@ export type CutoutOptions = {
   maskUrl?: string | null;
   differenceUrl?: string | null;
   onCompareReference?: (id: string | null) => void;
+  onLasso?:()=>void;
   comparePanel?: ReactNode;
   onCancelRepair?: () => void;
 };
@@ -204,6 +208,8 @@ export function CutoutPreview(props: PreviewProps) {
   const [tool, setTool] = useState<Tool>("pan");
   const [trail, setTrail] = useState<number[][]>([]);
   const [referenceId, setReferenceId] = useState<string | null>(null);
+  const [hover, setHover] = useState<[number,number] | null>(null);
+  const snapEdges = useViewStore(s => s.edgeSnap);
   const brushRadius = useViewStore((s) => s.brushRadius);
   const setRadius = useViewStore((s) => s.setBrushRadius);
   const width = image?.naturalWidth ?? 1,
@@ -382,7 +388,9 @@ export function CutoutPreview(props: PreviewProps) {
 
   function point(event: PointerEvent<HTMLDivElement>) {
     const rect = event.currentTarget.getBoundingClientRect();
-    return previewPoint(event.clientX - rect.left, event.clientY - rect.top, view, frame);
+    const p=previewPoint(event.clientX - rect.left, event.clientY - rect.top, view, frame);
+    return p && image && snapEdges && tool !== "pan"
+      ? brushPoint(image,p[0],p[1],[frame,sourceFrame,editRegion ?? null],[lockedForeground,lockedBackground]) : p;
   }
 
   function begin(event: PointerEvent<HTMLDivElement>, pane: "source" | "cutout") {
@@ -458,7 +466,7 @@ export function CutoutPreview(props: PreviewProps) {
       }}
       onKeyDown={(event) => {
         event.stopPropagation();
-        if (event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+        if (!cleanKey(event.nativeEvent)) return;
         if (event.key === "Escape" && cancelLayer()) {
           event.preventDefault();
           return;
@@ -486,6 +494,7 @@ export function CutoutPreview(props: PreviewProps) {
         </button>
       </header>
       <div className="cutout-toolbar">
+        {props.onLasso && canChoose && <button data-testid="open-preview-lasso" className="btn" onClick={props.onLasso}>套索修補</button>}
         {candidates.length > 1 && !readOnly && !comparing && (
           <div className="cutout-options" role="group" aria-label="切換預覽候選">
             {candidates.map((candidate, index) => (
@@ -631,6 +640,7 @@ export function CutoutPreview(props: PreviewProps) {
               {["平移", "畫筆", "擦除"][i]}
             </button>
           ))}
+          {tool !== "pan" && <BrushAids prefix="cutout" />}
           {tool !== "pan" &&
             BRUSH_RADII.map((radius) => (
               <button
@@ -701,7 +711,11 @@ export function CutoutPreview(props: PreviewProps) {
               data-testid={`cutout-${pane}-pane`}
               style={{ cursor: pane === "cutout" && editable && tool !== "pan" ? "crosshair" : "grab" }}
               onPointerDown={(event) => begin(event, pane)}
-              onPointerMove={drag}
+              onPointerMove={event => {
+                if (pane==="cutout" && editable && tool!=="pan") setHover(point(event));
+                drag(event);
+              }}
+              onPointerLeave={() => setHover(null)}
               onPointerUp={finish}
               onPointerCancel={cancelGesture}
               onLostPointerCapture={cancelGesture}
@@ -723,6 +737,9 @@ export function CutoutPreview(props: PreviewProps) {
                   {editable && tool !== "pan" && (
                     <div className="preview-boundary" style={boxStyle(editRegion ?? sourceFrame, view)} />
                   )}
+                  {pane === "cutout" && editable && tool !== "pan" && hover &&
+                    <BrushLoupe image={image} x={hover[0]} y={hover[1]} view={view} size={size}
+                      radius={brushRadius} crop={crop} lockedForeground={lockedForeground} lockedBackground={lockedBackground} region={editRegion} erase={tool==="erase"}/>}
                   {trail.length > 0 && (
                     <svg className="preview-trail" aria-hidden="true">
                       <polyline

@@ -113,7 +113,7 @@ describe("App", () => {
     expect(screen.queryByLabelText("選擇要編輯與匯出的類別")).not.toBeInTheDocument();
   });
 
-  it("uses the Viewer rectangle once and waits for an explicit return", async () => {
+  it.each(["CV Image Viewer", "Annotation"])("uses the %s rectangle once and waits for an explicit return", async (sender) => {
     const parent = { postMessage: vi.fn() };
     vi.stubGlobal("parent", parent);
     vi.stubGlobal("cimHost", { chooseFile: vi.fn() });
@@ -132,15 +132,17 @@ describe("App", () => {
     render(<App host={client} />);
     await act(async () => window.dispatchEvent(new MessageEvent("message", {
       source: parent as unknown as Window, origin: "null", data: {
-        type: "NATIVEAPP_SEGMENTATION_TASK", taskId: "b".repeat(32), name: "img.jpg", originApp:"cv-image-viewer",
-        image: new Blob(["img"], { type:"image/jpeg" }), annotation: {imageWidth:320, imageHeight:240,
+        type: "NATIVEAPP_SEGMENTATION_TASK", taskId: "b".repeat(32), name: "img.jpg", originApp:sender === "CV Image Viewer" ? "cv-image-viewer" : undefined,
+        image: new Blob(["img"], { type:"image/jpeg" }), annotation: {imageWidth:320, imageHeight:240, flags: { annotation_sam_box: sender === "Annotation" },
           shapes:[{label:"bear",shape_type:"rectangle",points:[[11,12],[211,178]]}]},
       },
     })));
     await waitFor(()=>expect(client.sessionsPropose).toHaveBeenCalledTimes(1));
     expect(client.sessionsLockRoi).toHaveBeenCalledWith("viewer",1,"bear",[11,12,211,178],null);
     expect(client.sessionsLockRoi).toHaveBeenCalledTimes(1);
-    expect(screen.getByTestId("return-annotation")).toHaveTextContent("儲存並返回 CV Image Viewer");
+    expect(screen.getByTestId("return-annotation")).toHaveTextContent("儲存並返回 " + sender);
+    expect(screen.getByTestId("region-status")).toHaveTextContent("儲存並返回");
+    expect(screen.getByTestId("region-status")).not.toHaveTextContent("空白鍵");
     expect(client.sessionsAccept).not.toHaveBeenCalled();
     expect(parent.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({type:"NATIVEAPP_SEGMENTATION_RETURN"}),"*");
   });
@@ -168,6 +170,8 @@ describe("App", () => {
       },
     })));
     expect(await screen.findByTestId("sam-tool-reason")).toHaveTextContent("請先框選");
+    expect(screen.getByTestId("region-status")).toHaveTextContent("儲存並返回");
+    expect(screen.getByTestId("handoff-sam-hint")).toHaveTextContent("取消會保留原標註");
     expect(screen.queryByTestId("return-to-sam")).not.toBeInTheDocument();
     expect(within(screen.getByTestId("sam-tool-reason")).queryByRole("button")).toBeNull();
     expect(screen.getByTestId("tool-point")).toBeDisabled();
@@ -2027,5 +2031,65 @@ describe("workbench safeguards",()=>{
     await act(async()=>pending.resolve({preview_id:"old",issue_id:"spot",base_revision:1,action:issue.action,bbox:issue.bbox,pixels:1,difference_preview:"delta"}));
     expect(screen.queryByTestId("apply-repair")).toBeNull();
     expect(client.sessionsRepairApply).not.toHaveBeenCalled();
+  });
+});
+
+describe("focused workbench controls", () => {
+  afterEach(() => act(()=>useViewStore.setState({snapshot:null, tool:"roi", railCollapsed:false, inspectorCollapsed:false})));
+  it("prioritizes active tools without stealing focus and lets operators pin or expand all", async () => {
+    const s=snap({controls:{local_edit:true,refine:true}});
+    const client=host(s);
+    useViewStore.setState({snapshot:s,tool:"roi"});
+    render(<App host={client}/>);
+    const button=screen.getByTestId("tool-brush");
+    button.focus();
+    act(()=>useViewStore.getState().setTool("brush"));
+    expect(screen.getByTestId("panel-edit")).toHaveAttribute("aria-pressed","true");
+    expect(button).toHaveFocus();
+    await userEvent.click(screen.getByTestId("panel-pin"));
+    act(()=>useViewStore.getState().setTool("roi"));
+    expect(screen.getByTestId("panel-edit")).toHaveAttribute("aria-pressed","true");
+    await userEvent.click(screen.getByTestId("panel-all"));
+    expect(screen.getByTestId("panel-all")).toHaveAttribute("aria-pressed","true");
+    expect(client.sessionsUndo).not.toHaveBeenCalled();
+  });
+  it("releases a late candidate asset without replacing its newer image", async () => {
+    const old=deferred<{url:string;revoke:boolean}>();
+    const s=snap();
+    const client=host(s);
+    client.loadAsset=vi.fn((token:string)=>token==="m1" ? old.promise :
+      Promise.resolve({url:"blob:new-mask",revoke:true}));
+    const revoke=vi.fn();
+    const previous=URL.revokeObjectURL;
+    URL.revokeObjectURL=revoke;
+    try {
+      useViewStore.setState({snapshot:s,tool:"roi"});
+      const app=render(<App host={client}/>);
+      await userEvent.click(screen.getByTestId("thumbnail-binary"));
+      act(()=>useViewStore.getState().applySnapshot({...s,revision:2,
+        candidates:[{...s.candidates[0],mask_token:"m2"}]}));
+      const card=screen.getByTestId("candidate-1");
+      await waitFor(()=>expect(card.querySelector("img")).toHaveAttribute("src","blob:new-mask"));
+      await act(async()=>old.resolve({url:"blob:old-mask",revoke:true}));
+      expect(card.querySelector("img")).toHaveAttribute("src","blob:new-mask");
+      expect(revoke).toHaveBeenCalledWith("blob:old-mask");
+      app.unmount();
+      expect(revoke).toHaveBeenCalledWith("blob:new-mask");
+      expect(client.sessionsSelect).not.toHaveBeenCalled();
+    } finally {URL.revokeObjectURL=previous;}
+  });
+  it("only shows real candidates; changing rendering never changes selection", async () => {
+    const s=snap();
+    s.candidates.push({...s.candidates[0],candidate_id:"two",mask_token:"m2"});
+    useViewStore.setState({snapshot:s});
+    const client=host(s);
+    render(<App host={client}/>);
+    expect(screen.getByTestId("candidate-2")).toBeInTheDocument();
+    expect(screen.queryByTestId("candidate-3")).toBeNull();
+    await userEvent.click(screen.getByTestId("thumbnail-binary"));
+    expect(screen.getByTestId("thumbnail-binary")).toHaveAttribute("aria-pressed","true");
+    expect(client.sessionsSelect).not.toHaveBeenCalled();
+    fireEvent.keyDown(window,{key:"Z",shiftKey:true,code:"KeyZ"});
+    expect(client.sessionsUndo).not.toHaveBeenCalled();
   });
 });

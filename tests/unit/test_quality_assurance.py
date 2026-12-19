@@ -37,3 +37,15 @@ def test_hole_and_one_pixel_bridge_are_reported_once():
     assert "ENCLOSED_HOLE" in codes
     assert "ONE_PIXEL_BRIDGE" in codes
     assert len(codes) == len({(issue["code"], tuple(issue["bbox"])) for issue in result["issues"]})
+
+
+def test_contacts_locate_the_actual_crop_side_in_image_coordinates():
+    mask = np.zeros((60, 80), dtype=bool)
+    mask[24:30, 21:25] = True
+    mask[12:17, 48:50] = True
+    report = analyze_mask(mask, crop_rect=(10, 10, 50, 30))
+    contacts = [i for i in report["issues"] if i["code"] == "CROP_BOUNDARY_CONTACT"]
+    assert [(i["measured"]["side"], i["bbox"]) for i in contacts] == [
+        ("右", [49, 12, 50, 17]), ("下", [21, 29, 25, 30])
+    ]
+    assert not report["blocking"]

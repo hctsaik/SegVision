@@ -21,9 +21,11 @@ export function annotationHandoffTask(message: Record<string, unknown>): Annotat
   return { taskId, name, image, ...(message.originApp === "cv-image-viewer" ? { originApp: message.originApp } : {}), annotation: annotation as Record<string, unknown> };
 }
 
-// Only an explicit Viewer rectangle is a prompt. Never replace imported manual masks.
-export function viewerPrompt(task: AnnotationHandoffTask): number[] | null {
-  if (task.originApp !== "cv-image-viewer") return null;
+// Only trusted handoff envelopes opt into a one-shot proposal. Never infer intent from a polygon.
+export function handoffPrompt(task: AnnotationHandoffTask): number[] | null {
+  const flags = task.annotation.flags;
+  if (task.originApp !== "cv-image-viewer" &&
+      (!flags || typeof flags !== "object" || !("annotation_sam_box" in flags) || flags.annotation_sam_box !== true)) return null;
   const { imageWidth, imageHeight, shapes } = task.annotation;
   if (typeof imageWidth !== "number" || typeof imageHeight !== "number" ||
       !Number.isSafeInteger(imageWidth) || !Number.isSafeInteger(imageHeight) ||
@@ -33,5 +35,5 @@ export function viewerPrompt(task: AnnotationHandoffTask): number[] | null {
       !pts.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite))) return null;
   const [[x0,y0],[x1,y1]] = pts;
   return x0 >= 0 && y0 >= 0 && x1 <= imageWidth && y1 <= imageHeight && x1 > x0 && y1 > y0
-    ? [x0,y0,x1,y1] : null;
+    ? [Math.floor(x0),Math.floor(y0),Math.ceil(x1),Math.ceil(y1)] : null;
 }

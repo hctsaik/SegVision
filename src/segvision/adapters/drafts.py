@@ -178,11 +178,13 @@ class DraftStore:
             },
             **dict(payload),
         }
+        published_mask = False
         try:
             mask_tmp.write_bytes(mask_bytes)
             with mask_tmp.open("r+b") as stream:
                 os.fsync(stream.fileno())
             os.replace(mask_tmp, mask_path)
+            published_mask = True
             sidecar_tmp.write_text(
                 json.dumps(record, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
                 encoding="utf-8",
@@ -194,6 +196,10 @@ class DraftStore:
         except OSError as exc:
             for path in (mask_tmp, sidecar_tmp):
                 path.unlink(missing_ok=True)
+            # Only this attempt's private nonce can be removed. A committed
+            # marker always wins, including when an OS error is ambiguous.
+            if published_mask and not os.path.lexists(sidecar_path):
+                mask_path.unlink(missing_ok=True)
             raise PersistenceError(f"draft publication failed: {exc}") from exc
         self._compact(item_dir, keep=nonce, dataset_id=dataset_id, item_id=item_id, checkpoint_validator=checkpoint_validator)
         return record

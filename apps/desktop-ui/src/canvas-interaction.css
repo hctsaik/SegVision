@@ -103,3 +103,113 @@
 .synced-preview > .qa-panel .repair-result img { width: 72px; height: 54px; }
 .synced-preview > .qa-panel .repair-result .btn { width: auto; }
 .synced-preview:has(.qa-panel) .preview-pane { height: clamp(170px, calc(68vh - 215px), 640px); }
+
+.brush-loupe {
+  position:absolute; z-index:10; pointer-events:none;
+  display:grid; justify-items:center; gap:3px;
+  color:white; background:#18263e; font:11px/1.4 var(--font-mono);
+  border-radius:6px; padding:3px; box-shadow:0 3px 15px #12203740;
+}
+.brush-loupe canvas, .preview-pane .brush-loupe canvas {
+  position:static; width:132px; height:132px; image-rendering:pixelated;
+  background:repeating-conic-gradient(#a4acb5 0 25%,#c8d0d9 0 50%) 0/12px 12px;
+}
+
+.viewer .viewer-actions { gap: 4px; }
+.viewer-actions .btn.viewer-fit { padding-inline: 6px; }
+.viewer-actions .viewer-zoom-original { display: none; }
+.viewer-navigation-hint { display:flex; align-items:center; gap:4px; flex-wrap:wrap; }
+.viewer-navigation-hint .viewer-hover { order:2; margin-left:auto; font-size:11px; }
+.viewer-navigation-hint .btn.viewer-fit { padding:0 6px; height:25px; line-height:23px; font-size:11px; }
+.viewer-navigation-hint .mode-guidance { flex:1 1 180px; }
+.viewer-navigation-hint button + .viewer-hover + .mode-guidance { padding-inline-start:5px; }
+.viewer-stage .edit-region-note .btn { width:auto; margin:0; flex:none; }
+.viewer .viewer-zoom-group .viewer-zoom { min-width: 52px; }
+.view-modes {
+  display: inline-flex;
+  padding: 2px;
+  gap: 2px;
+  background: white;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+.view-modes button {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 5px;
+  min-height: 27px;
+  padding: 0 9px;
+  cursor: pointer;
+  font: 650 12px/1.3 var(--font-ui);
+}
+.view-modes button:hover:enabled { background: var(--bg-hover); }
+.view-modes button[aria-pressed=true]:enabled { color: white; background: #235ca8; }
+.view-modes button:disabled { opacity: .45; cursor: default; }
+.viewer:not([data-mode=overlay]) .viewer-stage > :is(.viewer-overlay,.overlay-legend,.region-badge,
+  .two-point-box-note,.two-point-corner,.edit-region-label,.edit-region-note,.viewer-tool-note,.viewer-minimap,.lock-preview,.lock-target) {
+  visibility: hidden;
+}
+.viewer:is([data-mode=cutout],[data-mode=compare]) canvas[data-testid=annotation-canvas] {
+  background: repeating-conic-gradient(#e2e9f2 0 25%, white 0 50%) 0/20px 20px;
+}
+.compare-divider {
+  position: absolute;
+  pointer-events: none;
+  z-index: 4;
+  inset-block: 0;
+  border-left: 2px solid white;
+  box-shadow: 0 0 4px #1d304ca8;
+}
+.compare-divider input {
+  position: absolute;
+  top: 50%;
+  margin: 0;
+  pointer-events: auto;
+  appearance: none;
+  background: transparent;
+  cursor: ew-resize;
+  height: 32px;
+  transform: translateY(-50%);
+}
+.compare-divider input::-webkit-slider-thumb {
+  appearance: none;
+  width: 30px;
+  height: 30px;
+  border: 2px solid white;
+  border-radius: 50%;
+  background: linear-gradient(90deg,#235ca8 38%,white 38% 44%,#235ca8 44% 56%,white 56% 62%,#235ca8 62%);
+  box-shadow: 0 1px 6px #102a4670;
+}
+.viewer .edit-crop-handle[data-inline=true] {
+  min-width: 22px;
+  padding: 1px 2px;
+  line-height: 18px;
+}
+.viewer-stage:has(.edit-crop-preview) > .two-point-box-note:not([role=status]) { display:none; }
+.qa-count {
+  display: inline-block;
+  margin-left: 3px;
+  padding: 1px 4px;
+  background: #ffebca;
+  border-radius: 6px;
+  color: #883907;
+  font-size: 11px;
+}
+.issue-marker {
+  position: absolute;
+  pointer-events: none;
+  border-radius: 5px;
+  border: 2px solid #f97316;
+  box-shadow: 0 0 0 1px white, 0 0 0 3px #41270066;
+  box-sizing: border-box;
+  z-index: 3;
+}
+.issue-position { padding: 6px; background: var(--warn-bg); color: var(--warn); }
+.viewer-tool-note .btn { width: auto; margin: 0; flex: none; }
+.viewer-stage:has(.viewer-tool-note) .region-badge { display: none; }
+@media (max-width: 1350px) {
+  .viewer .viewer-actions { gap: 3px; }
+  .viewer-actions .btn.viewer-fit { padding-inline: 5px; }
+  .view-modes button { padding-inline: 7px; }
+}

@@ -149,3 +149,11 @@ describe("NativeApp close prompt", () => {
     expect(isNativeAppJobActive(null)).toBe(false);
   });
 });
+it("warns before abandoning a batch and temporary suggestions, respecting cancellation",async()=>{
+ const harness=createWindow({decision:false});
+ const off=installNativeAppClosePrompt(()=>({busy:false,draftDirty:false,batchBusy:true,temporary:true}),undefined,harness.current);
+ await sendClose(harness);
+ expect(harness.confirm).toHaveBeenCalledWith(expect.stringContaining("未採用的暫存建議"));
+ expect(harness.replies[0].message).toMatchObject({allow:false});
+ off();
+});

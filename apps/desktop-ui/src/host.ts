@@ -168,8 +168,28 @@ export type OpenedAnnotationHandoff = {
   choose_label: string[];
 };
 
+export type WorkspaceBody = Record<string, unknown> & {op:string;destination_grant_id?:string};
+type WorkspaceCall = <T>(id:string,body:WorkspaceBody,signal?:AbortSignal)=>Promise<T>;
+type LocalCall = <T>(id:string,base:number,body:WorkspaceBody,signal?:AbortSignal)=>Promise<T>;
+
+function workspaceCall(send: WorkspaceCall, source:()=>string|undefined, output:()=>string|undefined): WorkspaceCall {
+  return async <T>(id:string,body:WorkspaceBody,signal?:AbortSignal) => {
+    const grant_id=source(), output_grant_id=output();
+    if(!grant_id)throw new Error("請先選擇圖片資料夾。");
+    const request={base_revision:0,...body,grant_id,output_grant_id};
+    if(!body.destination_grant_id)return send<T>(id,request,signal);
+    const {ticket}=await send<{ticket:string}>(id,{op:"destination",base_revision:0,grant_id,output_grant_id:body.destination_grant_id},signal);
+    if(!ticket || source()!==grant_id || output()!==output_grant_id)throw new Error("資料夾已變更，請重新選擇。");
+    return send<T>(id,{...request,ticket},signal);
+  };
+}
+
 export type HostClient = {
+  localEdits?: LocalCall;
+  workspace?: WorkspaceCall;
+  pickExportFolder?():Promise<{grant_id:string;display_name:string}>;
   engineHealth(): Promise<{
+    workbench?: string[];
     ready: boolean;
     setup_state: string;
     backend?: { name?: string; approved?: boolean };
@@ -327,7 +347,7 @@ async function sidecarJson<T>(
 
 type HttpFolderAccess =
   | { datasetPath: string; outputPath: string }
-  | { pickFolder: HostClient["pickerOpenFolder"]; outputGrant: () => string | undefined };
+  | { pickFolder: (kind: FolderGrantKind | "export")=>ReturnType<HostClient["pickerOpenFolder"]>; outputGrant: () => string | undefined };
 
 function createHttpHost(baseUrl: string, secret: string, folders: HttpFolderAccess): HostClient {
   function headers(path: string): Record<string, string> {
@@ -390,6 +410,15 @@ function createHttpHost(baseUrl: string, secret: string, folders: HttpFolderAcce
   }
   return {
     engineHealth: () => get("/v1/health"),
+    pickExportFolder: "pickFolder" in folders ? ()=>folders.pickFolder("export") : undefined,
+    workspace:workspaceCall(async <T>(id:string,body:WorkspaceBody,signal?:AbortSignal)=>{
+      if(!body.ticket)await revalidateDataset(signal);
+      return post<T>(`/v1/datasets/${encodeURIComponent(id)}/workspace`,body,signal);
+    },()=>activeDatasetGrant,()=>"outputGrant" in folders?folders.outputGrant():folders.outputPath?"e2e-output":undefined),
+    localEdits:async <T>(id:string,base:number,body:WorkspaceBody,signal?:AbortSignal)=>{
+      await revalidateDataset(signal);
+      return post<T>(`/v1/sessions/${encodeURIComponent(id)}/local-edits`,{...body,base_revision:base,grant_id:activeDatasetGrant},signal);
+    },
     engineRestart: () => post("/v1/engine/restart", {}),
     pickerOpenFolder: "pickFolder" in folders
       ? folders.pickFolder
@@ -543,6 +572,9 @@ export function createTauriHost(): HostClient {
   let datasetGrant: string | undefined;
   return {
     engineHealth: () => tauriInvoke("engine_health", {}),
+    pickExportFolder:()=>tauriInvoke("picker_open_folder",{kind:"output"}),
+    workspace:workspaceCall((id,payload)=>tauriInvoke("datasets_workspace",{dataset_id:id,payload}),()=>datasetGrant,()=>outputGrant),
+    localEdits:(id,base,body)=>tauriInvoke("sessions_local_edits",{session_id:id,payload:{...body,base_revision:base,grant_id:datasetGrant}}),
     engineRestart: () => tauriInvoke("engine_restart", {}),
     pickerOpenFolder: async (kind) => {
       const result = await tauriInvoke<Awaited<ReturnType<HostClient["pickerOpenFolder"]>>>("picker_open_folder", { kind });
@@ -752,9 +784,12 @@ export async function pickDirectoryViaCimShell(title = "開啟資料夾"): Promi
 
 export function createCimShellHost(baseUrl: string, secret: string): HostClient {
   const paths = { dataset: "", output: "" };
-  const live = () => createE2EHost(baseUrl, secret, paths.dataset, paths.output);
+  const liveHost = createHttpHost(baseUrl, secret, {get datasetPath(){return paths.dataset},get outputPath(){return paths.output}});
+  const live = () => liveHost;
   return {
     engineHealth: () => live().engineHealth(),
+    localEdits: liveHost.localEdits,
+    workspace: liveHost.workspace,
     engineRestart: () => live().engineRestart!(),
     pickerOpenFolder: async (kind) => {
       const path = await pickDirectoryViaCimShell(kind === "output" ? "選擇儲存資料夾" : "開啟圖片資料夾");

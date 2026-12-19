@@ -6,6 +6,7 @@ import io
 import secrets
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -25,6 +26,7 @@ class Asset:
     session_id: str
     revision: int
     expires_at: float
+    check: Callable[[], None] | None = None
 
 
 class AssetStore:
@@ -43,6 +45,7 @@ class AssetStore:
         session_id: str,
         revision: int,
         ttl_s: float | None = None,
+        check: Callable[[], None] | None = None,
     ) -> str:
         if kind not in {
             "source_image",
@@ -63,7 +66,7 @@ class AssetStore:
                     del self._items[key]
                 self._next_sweep = now + min(30.0, ttl)
             self._items[token] = Asset(
-                token, kind, media_type, body, session_id, revision, now + ttl
+                token, kind, media_type, body, session_id, revision, now + ttl, check
             )
         return token
 
@@ -74,6 +77,12 @@ class AssetStore:
             asset = self._items.get(token)
         if asset is None or asset.expires_at <= time.time():
             raise ProtocolError("not_found", "asset token expired or unknown")
+        if asset.check is not None:
+            try:
+                asset.check()
+            except ProtocolError:
+                self.discard(token)
+                raise
         return asset
 
     def discard(self, token: str) -> None:
@@ -88,6 +97,7 @@ class AssetStore:
         revision: int,
         kind: str = "mask",
         ttl_s: float | None = None,
+        check: Callable[[], None] | None = None,
     ) -> str:
         arr = np.asarray(mask)
         if arr.dtype == np.bool_:
@@ -100,6 +110,7 @@ class AssetStore:
         return self.put(
             kind=kind,
             ttl_s=ttl_s,
+            check=check,
             body=buf.getvalue(),
             media_type="image/png",
             session_id=session_id,

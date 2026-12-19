@@ -197,6 +197,37 @@ def _discontinuous_timing(provenance: Mapping[str, Any], *, accepted: bool) -> d
     return timing
 
 
+def _accepted_operations(operations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Project signed repairs onto v1 foreground/background writes for export.
+
+    The frozen sidecar has no local_repair kind. A mixed smooth operation has
+    two polarities but a single source sequence, checkpoint and selection hash.
+    Core history and resumable drafts keep the original, atomic operation.
+    """
+    output: list[dict[str, Any]] = []
+    for op in operations:
+        if op.get("kind") != "local_repair":
+            output.append({**op, "sequence": len(output) + 1})
+            continue
+        params = op["parameters"]
+        # Older QA repairs record a single target and pixel count.
+        writes = (
+            [(params["target"], params["pixels"])] if "target" in params
+            else [(True, params["added"]), (False, params["removed"])]
+        )
+        for target, pixels in writes:
+            if pixels:
+                output.append({
+                    "sequence": len(output) + 1,
+                    "kind": "brush" if target else "erase",
+                    "parameters": {
+                        **params, "source_operation": "local_repair",
+                        "source_sequence": op["sequence"], "target": target, "pixels": pixels,
+                    },
+                })
+    return output
+
+
 class AcceptedStore:
     """Writes accepted pairs with sidecar-last publication semantics."""
 
@@ -338,7 +369,7 @@ class AcceptedStore:
                 }
                 for i, q in enumerate(prompt_history)
             ],
-            "operations": p.get("operations", []),
+            "operations": _accepted_operations(p.get("operations", [])),
             "region_workflow": {
                 "pass_index": int(p.get("pass_index", 0)),
                 "frozen_regions": (
