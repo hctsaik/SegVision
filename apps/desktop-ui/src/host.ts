@@ -402,6 +402,9 @@ function createHttpHost(baseUrl: string, secret: string, folders: HttpFolderAcce
   // The managed proxy resolves dataset grants on datasets/open. Revalidate
   // the opaque grant before reading a pair or forking a local draft.
   let activeDatasetGrant: string | undefined;
+  // Session-specific authority over the single uploaded image, never the
+  // source folder or an unrelated dataset already open in the workbench.
+  const viewerTasks = new Map<string, string>();
   async function revalidateDataset(signal?: AbortSignal) {
     if ("outputGrant" in folders) {
       if (!activeDatasetGrant) throw new Error("請重新選擇圖片資料夾。");
@@ -416,25 +419,28 @@ function createHttpHost(baseUrl: string, secret: string, folders: HttpFolderAcce
       return post<T>(`/v1/datasets/${encodeURIComponent(id)}/workspace`,body,signal);
     },()=>activeDatasetGrant,()=>"outputGrant" in folders?folders.outputGrant():folders.outputPath?"e2e-output":undefined),
     localEdits:async <T>(id:string,base:number,body:WorkspaceBody,signal?:AbortSignal)=>{
-      await revalidateDataset(signal);
-      return post<T>(`/v1/sessions/${encodeURIComponent(id)}/local-edits`,{...body,base_revision:base,grant_id:activeDatasetGrant},signal);
+      const task = viewerTasks.get(id);
+      if (!task) await revalidateDataset(signal);
+      return post<T>(`/v1/sessions/${encodeURIComponent(id)}/local-edits`,{...body,base_revision:base,grant_id:task ?? activeDatasetGrant},signal);
     },
     engineRestart: () => post("/v1/engine/restart", {}),
     pickerOpenFolder: "pickFolder" in folders
       ? folders.pickFolder
       : async (kind) => ({ grant_id: `e2e-${kind}`, display_name: `e2e-${kind}` }),
-    openAnnotationHandoff: (task) => {
+    openAnnotationHandoff: async (task) => {
       const metadata = new TextEncoder().encode(JSON.stringify({
         task_id: task.taskId, name: task.name, annotation: task.annotation,
       }));
       const prefix = new Uint8Array(4);
       new DataView(prefix.buffer).setUint32(0, metadata.byteLength);
       const path = "/v1/assets/annotation-handoff";
-      return sidecarJson<OpenedAnnotationHandoff>(`${baseUrl}${path}`, {
+      const opened = await sidecarJson<OpenedAnnotationHandoff>(`${baseUrl}${path}`, {
         method: "POST",
         headers: { ...headers(path), "Content-Type": "application/octet-stream" },
         body: new Blob([prefix, metadata, task.image]),
       });
+      if (task.originApp === "cv-image-viewer") viewerTasks.set(opened.snapshot.protocol_session_id, task.taskId);
+      return opened;
     },
     annotationHandoffResult: (taskId, sessionId, revision, candidateId, acknowledgeCleanup) =>
       post(`/v1/annotation-handoffs/${encodeURIComponent(taskId)}/result`, {
@@ -516,7 +522,9 @@ function createHttpHost(baseUrl: string, secret: string, folders: HttpFolderAcce
     },
     sessionsQa: (sessionId) => post(`/v1/sessions/${sessionId}/qa`, {}),
     labelmePreview: (sessionId) => post("/v1/labelme/preview", { session_id: sessionId }),
-    labelmeExport: (sessionId, _outputGrantId, acknowledgeCleanup = false, reviewPackage = false) => post("/v1/labelme/export", { session_id: sessionId, acknowledge_cleanup: acknowledgeCleanup, review_package: reviewPackage }),
+    labelmeExport: (sessionId, outputGrantId, acknowledgeCleanup = false, reviewPackage = false) =>
+      post("/v1/labelme/export", { session_id: sessionId, acknowledge_cleanup: acknowledgeCleanup, review_package: reviewPackage,
+        ...(viewerTasks.has(sessionId) ? { output_grant_id: outputGrantId } : {}) }),
     labelmeImport: (sessionId, document, labelMapping, decision, preserveLabel, selectedLabel) =>
       post("/v1/labelme/import", {
         session_id: sessionId,
@@ -556,7 +564,11 @@ function createHttpHost(baseUrl: string, secret: string, folders: HttpFolderAcce
         reason,
         ...outputSelection(outputGrantId),
       }),
-    sessionsClose: (sessionId, base) => post(`/v1/sessions/${sessionId}/close`, { base_revision: base }),
+    sessionsClose: async (sessionId, base) => {
+      const result = await post<Snapshot>(`/v1/sessions/${sessionId}/close`, { base_revision: base });
+      viewerTasks.delete(sessionId);
+      return result;
+    },
     jobsCancel: (sessionId, jobId) =>
       post(`/v1/jobs/${jobId}/cancel`, { session_id: sessionId, job_id: jobId }),
     loadAsset,

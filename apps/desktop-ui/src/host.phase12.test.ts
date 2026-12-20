@@ -65,3 +65,29 @@ it("keeps nested payload keys in the Rust bridge", async () => {
     }),
   });
 });
+
+it("binds Viewer repairs to the uploaded task and restores ordinary grant validation on close", async () => {
+  const seen: {path: string; body: Record<string, unknown>}[] = [];
+  const taskId = "a".repeat(32);
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith("/annotation-handoff")) {
+      return new Response(JSON.stringify({ snapshot: { protocol_session_id: "uploaded" } }));
+    }
+    seen.push({ path, body: JSON.parse(String(init.body)) });
+    return new Response("{}");
+  }));
+  const client = createNativeAppHost("test");
+  await client.datasetsOpen("ordinary");
+  await client.openAnnotationHandoff!({ originApp: "cv-image-viewer", name: "image.png",
+    taskId, image: new Blob(["image"], {type:"image/png"}), annotation: {shapes:[]} });
+  await client.localEdits!("uploaded", 4, { op: "cancel", preview_id: "p" });
+  expect(seen.map(entry => entry.path)).toEqual(["/v1/datasets/open", "/v1/sessions/uploaded/local-edits"]);
+  expect(seen.at(-1)?.body.grant_id).toBe(taskId);
+  await client.labelmeExport!("uploaded", "separate");
+  expect(seen.at(-1)?.body.output_grant_id).toBe("separate");
+  await client.sessionsClose("uploaded", 4);
+  await client.localEdits!("uploaded", 5, { op: "cancel", preview_id: "p" });
+  expect(seen.at(-2)?.body).toMatchObject({grant_id: "ordinary", validate_only: true});
+  expect(seen.at(-1)?.body.grant_id).toBe("ordinary");
+});

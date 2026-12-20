@@ -1637,3 +1637,40 @@ def test_annotation_handoff_requires_label_before_sam_when_multiple_labels(clien
     })
     assert response.is_success, response.text
     assert response.json()["controls"]["refine"]
+
+
+def test_viewer_workbench_lasso_is_bound_to_one_uploaded_image(client: TestClient, dataset: Path):
+    task = _rid()
+    doc = {"imageWidth": 50, "imageHeight": 40, "shapes": [
+        {"label": "bear", "shape_type": "rectangle", "points": [[18, 14], [32, 28]]},
+    ]}
+    metadata = json.dumps({"task_id": task, "name": "viewer.png", "annotation": doc}).encode()
+    source = (dataset / "part.png").read_bytes()
+    opened = client.post("/v1/assets/annotation-handoff", headers={**HEADERS, "content-type": "application/octet-stream"},
+                         content=len(metadata).to_bytes(4, "big") + metadata + source)
+    assert opened.is_success, opened.text
+    snapshot = opened.json()["snapshot"]
+    sid = snapshot["protocol_session_id"]
+    url = f"/v1/sessions/{sid}"
+    request = {"request_id": _rid(), "grant_id": task, "base_revision": snapshot["revision"]}
+    preview = dict(request, op="preview", action="remove", scope="lasso",
+                   candidate_id=snapshot["selected_candidate_id"], points=[[18, 14], [25, 14], [18, 23]])
+    denied = client.post(url + "/local-edits", headers=HEADERS, json=dict(preview, grant_id=_rid()))
+    assert denied.status_code == 401, denied.text
+    plan = client.post(url + "/local-edits", headers=HEADERS, json=preview)
+    assert plan.is_success and plan.json()["removed"] > 0, plan.text
+    edit = client.post(url + "/local-edits", headers=HEADERS,
+                       json=dict(request, op="apply", preview_id=plan.json()["preview_id"], request_id=_rid()))
+    assert edit.is_success, edit.text
+    updated = edit.json()
+    assert updated["selected_candidate_id"] != snapshot["selected_candidate_id"]
+    result = client.post(f"/v1/annotation-handoffs/{task}/result", headers=HEADERS,
+                         json={"session_id": sid, "request_id": _rid(), "base_revision": updated["revision"],
+                               "candidate_id": updated["selected_candidate_id"], "acknowledge_cleanup": True})
+    assert result.is_success, result.text
+    output = result.json()["annotation"]
+    assert output["imagePath"] == "viewer.png" and output["shapes"][0]["label"] == "bear"
+    assert output["shapes"][0]["shape_type"] == "polygon"
+    closed = client.post(url + "/close", headers=HEADERS,
+                         json={"request_id": _rid(), "base_revision": updated["revision"]})
+    assert closed.is_success and (dataset / "part.png").read_bytes() == source

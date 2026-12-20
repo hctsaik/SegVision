@@ -249,6 +249,49 @@ describe("App", () => {
     expect(within(screen.getByTestId("sam-tool-reason")).queryByRole("button")).toBeNull();
   });
 
+  it("opens the full Viewer tool panel, guards unchanged masks and returns edits on Cmd+S", async () => {
+    const parent = { postMessage: vi.fn() };
+    vi.stubGlobal("parent", parent);
+    vi.stubGlobal("cimHost", { chooseFile: vi.fn() });
+    vi.stubGlobal("NATIVEAPP_LOCAL_API", "");
+    useViewStore.setState({ snapshot: null, datasetId: null, items: [], currentItemId: null, uiError: null });
+    const imported = snap({ protocol_session_id: "viewer", workflow_state: "LOCAL_EDITING",
+      controls: { local_edit: true }, assets: {source_image:null, thumbnail:null, mask:"imported"} });
+    const client = host(imported);
+    client.engineHealth = vi.fn(async () => ({ready:true,setup_state:"ready",workbench:["local_edits"]}));
+    client.localEdits = vi.fn();
+    client.pickExportFolder = vi.fn(async () => ({ grant_id:"one-off", display_name:"export" }));
+    client.labelmeExport = vi.fn(async () => ({path:"image.json"}));
+    client.openAnnotationHandoff = vi.fn(async () => ({ dataset_id: "task",
+      item:{item_id:"image",image_id:"image",display_name:"image.png",class_id:"part"},
+      snapshot:imported, choose_label:[] }));
+    const taskId = "b".repeat(32);
+    const result = {label:"part", annotation:{ imagePath:"image.png", shapes:[] }};
+    client.annotationHandoffResult = vi.fn(async () => result);
+    render(<App host={client} />);
+    const send = (data: object) => act(async () => {
+      window.dispatchEvent(new MessageEvent("message", {source:parent as unknown as Window, origin:"null", data}));
+    });
+    await send({ type:"NATIVEAPP_SEGMENTATION_TASK", taskId, originApp:"cv-image-viewer", name:"image.png",
+      image:new Blob(["image"],{type:"image/png"}),annotation:{shapes:[]} });
+    expect(await screen.findByTestId("open-lasso")).toBeInTheDocument();
+    expect(screen.getByTestId("panel-all")).toHaveAttribute("aria-pressed","true");
+    expect(screen.getByTestId("labelme-import")).toBeInTheDocument();
+    expect(screen.queryByTestId("open-dataset")).toBeNull();
+    fireEvent.keyDown(window,{key:"s",metaKey:true});
+    expect(client.annotationHandoffResult).not.toHaveBeenCalled();
+    act(() => useViewStore.setState({snapshot:{...imported,selected_candidate_id:"repaired",revision:2}}));
+    await userEvent.click(screen.getByTestId("labelme-export"));
+    await waitFor(()=>expect(client.labelmeExport).toHaveBeenCalledWith("viewer","one-off",false,false));
+    expect(client.pickerOpenFolder).not.toHaveBeenCalled();
+    fireEvent.keyDown(window,{key:"s",metaKey:true});
+    await waitFor(()=>expect(parent.postMessage).toHaveBeenCalledWith(
+      {type:"NATIVEAPP_SEGMENTATION_RETURN",taskId,...result},"*"));
+    expect(client.sessionsAccept).not.toHaveBeenCalled();
+    await send({type:"NATIVEAPP_SEGMENTATION_RETURN_RESULT", taskId,ok:true});
+    await waitFor(()=>expect(client.sessionsClose).toHaveBeenCalledWith("viewer",2));
+  });
+
   it("returns a scoped Annotation mask without either folder picker and preserves it on retry", async () => {
     const parent = { postMessage: vi.fn() };
     vi.stubGlobal("parent", parent);

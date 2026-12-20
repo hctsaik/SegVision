@@ -44,7 +44,18 @@ def _check_source(dataset: Dataset, sess: DesktopSession) -> None:
         raise ProtocolError("validation_failed", "原圖無法驗證，請重新授權資料夾。") from exc
 
 
-def _checked_dataset(app: DesktopApplication, sess: DesktopSession) -> Dataset:
+def _checked_dataset(
+    app: DesktopApplication, sess: DesktopSession, *, local_edit: bool = False,
+) -> Dataset:
+    # A handoff owns exactly one temporary image. Only the bound editor may
+    # repair it. Comparison and revision drafts still require a real dataset.
+    task = app._annotation_handoff
+    if task and task.dataset_id == sess.dataset_id and (
+        not local_edit or task.session_id != sess.protocol_session_id
+        or task.task_id != sess.dataset_grant or task.awaiting_label_choice
+        or sess.item.path.parent != Path(task.directory.name).resolve()
+    ):
+        raise ProtocolError("unauthorized", "目前交接無法使用這項操作。")
     dataset = app._datasets.get(sess.dataset_id)
     if (
         not dataset
@@ -52,7 +63,6 @@ def _checked_dataset(app: DesktopApplication, sess: DesktopSession) -> Dataset:
         or app._dataset_grants.get(sess.dataset_id) != sess.dataset_grant
         or not dataset.root.is_dir()
         or dataset.root.resolve() != dataset.root
-        or (app._annotation_handoff and app._annotation_handoff.dataset_id == sess.dataset_id)
     ):
         raise ProtocolError("unauthorized", "圖片資料夾授權已失效，請重新開啟。")
     return dataset

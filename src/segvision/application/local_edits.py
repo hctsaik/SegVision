@@ -343,7 +343,7 @@ def dispatch(app: DesktopApplication, session_id: str, body: dict[str, Any]) -> 
         if op != "poll" or (
             sess.local_job and sess.local_job.future.done() and not sess.local_job.results
         ):
-            _check_source(_checked_dataset(app, sess), sess)
+            _check_source(_checked_dataset(app, sess, local_edit=True), sess)
         if op == "preview":
             return _plan(app, sess, body)
         if op == "poll":

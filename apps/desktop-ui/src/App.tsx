@@ -838,7 +838,9 @@ function Workspace({ client }: { client: HostClient }) {
       .finally(() => setComputePhase("idle"));
   }
 
+  const returnButton = useRef<HTMLButtonElement>(null);
   const fromViewer = annotationHandoff.current?.viewer === true;
+  const singleImageTools = !activeAnnotation || fromViewer;
   const fromBox = annotationHandoff.current?.boxPrompt === true;
   const returnTarget = fromViewer ? "CV Image Viewer" : "Annotation";
   useEffect(() => {
@@ -871,6 +873,11 @@ function Workspace({ client }: { client: HostClient }) {
       }
       const opened = await client.openAnnotationHandoff(task);
       const restore = () => {
+        if (task.originApp === "cv-image-viewer") {
+          setAllTools(allTools);
+          setPinned(pinned);
+          setInspectorCollapsed(inspectorCollapsed);
+        }
         ++navigationEpoch.current;
         ++datasetEpoch.current;
         pageRequest.current = null;
@@ -922,6 +929,11 @@ function Workspace({ client }: { client: HostClient }) {
         sessionId: opened.snapshot.protocol_session_id, document: null, choices: opened.choose_label,
       } : null);
       setTool("roi");
+      if (task.originApp === "cv-image-viewer") {
+        setInspectorCollapsed(false);
+        setPinned(false);
+        setAllTools(true);
+      }
       setActiveAnnotation(true);
       reply(true);
     } catch (error) {
@@ -1055,7 +1067,7 @@ function Workspace({ client }: { client: HostClient }) {
       total: datasetItemCount ?? items.length, done: progress.accepted + progress.review,
       tool, view: {zoom:datasetView.zoom, panX:datasetView.panX, panY:datasetView.panY},
     } : null);
-  useDatasetCenter(hasNativeAppParent(), value => {
+  useDatasetCenter(hasNativeAppParent() && window.location.hash !== "#cv-review" && !activeAnnotation, value => {
     if (annotationHandoff.current || savingMaskRef.current || resolvingNavigationRef.current ||
         snapshot?.draft?.dirty || isNativeAppJobActive(snapshot?.job?.status)) {
       setUiError("請先完成交接、儲存草稿或等目前工作結束，再從資料集中心開啟。");
@@ -1475,9 +1487,17 @@ function Workspace({ client }: { client: HostClient }) {
 
   async function exportLabelMe(reviewPackage = false) {
     const current = useViewStore.getState().snapshot;
-    if (annotationHandoff.current || !current || !client.labelmeExport || labelmeBlocked) return;
+    if (!singleImageTools || !current || !client.labelmeExport || labelmeBlocked || returningAnnotation.current) return;
     const sequence=labelSequence.current;
-    const grant = await ensureOutputGrant();
+    let grant: string | null;
+    if (fromViewer) {
+      // Pick a one-off destination. Never reuse or replace an open project's output.
+      if (!client.pickExportFolder || !beginFolderAction("output")) return;
+      try { grant = (await client.pickExportFolder()).grant_id; }
+      catch (error) { handleFolderError(error, "output"); return; }
+      finally { finishFolderAction(); }
+      if (annotationHandoff.current?.sessionId !== current.protocol_session_id) return;
+    } else grant = await ensureOutputGrant();
     if (!grant) return;
     if(sequence!==labelSequence.current || identity!==reviewIdentity(useViewStore.getState())){
       const latest=useViewStore.getState().snapshot;
@@ -1598,6 +1618,15 @@ function Workspace({ client }: { client: HostClient }) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (annotationHandoff.current?.viewer && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+        if (e.defaultPrevented || e.isComposing || e.altKey || e.shiftKey) return;
+        e.preventDefault();
+        if (e.repeat || actionsOpen || cutoutPreviewOpen || localEditor || dirtyNavigation ||
+            document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]') ||
+            (e.target instanceof Element && e.target.closest("input,textarea,select,[contenteditable=true]"))) return;
+        returnButton.current?.click();
+        return;
+      }
       if (!allowsShortcut(e, false, true) || actionsOpen || cutoutPreviewOpen || expandDialog.current?.open ||
           exploring || localEditor || dirtyNavigation || folderActionRef.current || savingMaskRef.current) return;
       const snap = useViewStore.getState().snapshot;
@@ -1851,7 +1880,7 @@ function Workspace({ client }: { client: HostClient }) {
               {folderAction === "output" ? "選取儲存資料夾…" : outputGrantId ? "更改儲存資料夾" : "設定儲存資料夾"}
             </button>
           </div>}
-            {!activeAnnotation && snapshot?.assets.mask && <button type="button" className="btn header-btn" data-testid="labelme-review-package"
+            {singleImageTools && (!fromViewer || client.pickExportFolder) && snapshot?.assets.mask && <button type="button" className="btn header-btn" data-testid="labelme-review-package"
               disabled={labelmeBlocked || !client.labelmeExport}
               title="匯出原圖、目前類別的 LabelMe 多邊形，以及 CV Image Viewer 使用的 YOLO 外接框。"
               onClick={() => void exportLabelMe(true)}>匯出給 Annotation / CV Image Viewer</button>}
@@ -1859,14 +1888,17 @@ function Workspace({ client }: { client: HostClient }) {
               data-testid="labelme-import-sidecar" onClick={() => void importLabelMe(null)}>匯入同名 LabelMe</button>}
             {activeAnnotation && <>
               <button type="button" className="btn header-btn accept" data-testid="return-annotation"
-                title={fromViewer ? "返回後再決定是否接受" : "以目前遮罩取代選取的物件"}
-                disabled={!snapshot?.assets.mask || returningMask || displayedCompute !== "idle" || ((fromViewer || fromBox) && snapshot.selected_candidate_id === annotationHandoff.current?.originalCandidate) || isNativeAppJobActive(snapshot?.job?.status)}
+                ref={returnButton}
+                aria-keyshortcuts={fromViewer ? "Meta+S Control+S" : undefined}
+                title={fromViewer ? "⌘S / Ctrl+S 儲存並返回，回到 Viewer 再決定是否接受" : "以目前遮罩取代選取的物件"}
+                disabled={!snapshot?.assets.mask || returningMask || !!folderAction || !!localEditor || !!labelChoice || displayedCompute !== "idle" || ((fromViewer || fromBox) && snapshot.selected_candidate_id === annotationHandoff.current?.originalCandidate) || isNativeAppJobActive(snapshot?.job?.status)}
                 onClick={() => void returnToAnnotation()}>
                 {returningMask ? "正在帶回 " + returnTarget + "…" : "儲存並返回 " + returnTarget}
+                {fromViewer && !returningMask && <kbd>⌘S</kbd>}
               </button>
               <button type="button" className="btn header-btn" data-testid="cancel-annotation"
                 title="取消交接並保留原標註"
-                disabled={returningMask || handoffChoice?.importing || displayedCompute !== "idle" || isNativeAppJobActive(snapshot?.job?.status)}
+                disabled={returningMask || !!folderAction || !!localEditor || handoffChoice?.importing || displayedCompute !== "idle" || isNativeAppJobActive(snapshot?.job?.status)}
                 onClick={cancelAnnotationHandoff}>取消交接</button>
               {snapshot?.selected_candidate_id && snapshot.selected_candidate_id === annotationHandoff.current?.originalCandidate &&
                 <span className="muted-line handoff-hint" data-testid="handoff-sam-hint">{fromBox && !fromViewer ? (displayedCompute !== "idle" ? "正在用 Annotation 選取框產生遮罩…" : "可重新框選或用畫筆修正，確認後再儲存並返回。") : fromViewer ? (displayedCompute !== "idle" ? "正在依選取框產生遮罩…" : "可重新框選或用畫筆修正，返回後再決定是否接受。") : "儲存會取代選取的物件，取消會保留原標註。"}</span>}
@@ -2061,7 +2093,7 @@ function Workspace({ client }: { client: HostClient }) {
           cropEdgeRiskUrl={cropEdgeRiskUrl}
           cutoutPreview={cutoutPreviewOpen ? {
             client,focusRect,differenceUrl,
-            onLasso: supportsLocal && !comparison && !reference && !activeAnnotation && snapshot?.controls.local_edit ? ()=>setLocalEditor("lasso"):undefined,
+            onLasso: supportsLocal && !comparison && !reference && singleImageTools && snapshot?.controls.local_edit ? ()=>setLocalEditor("lasso"):undefined,
             ...(comparison ? {maskUrl:externalUrl,readOnly:true}:{}),
             onCompareReference:setReference,
             onCancelRepair:qa.change ? qa.cancel : undefined,
@@ -2309,7 +2341,7 @@ function Workspace({ client }: { client: HostClient }) {
           togglePinned={() => { setAllTools(false); setPinned(!pinned); }}
           toggleAll={() => { setPinned(false); setAllTools(!allTools); }} />}
         <div className="inspector-body" data-priority={allTools ? "all" : panel} ref={inspectorBody}>
-        {supportsLocal && !activeAnnotation && <button className="btn open-lasso" data-testid="open-lasso"
+        {supportsLocal && singleImageTools && <button className="btn open-lasso" data-testid="open-lasso"
            disabled={!snapshot?.controls.local_edit || !imageSize || displayedCompute!=="idle" || !historyReady}
            onClick={()=>setLocalEditor("lasso")}>套索修補</button>}
         <div tabIndex={-1} data-panel="candidates">
@@ -2674,7 +2706,7 @@ function Workspace({ client }: { client: HostClient }) {
             >
               LabelMe 預覽
             </button>
-            {!activeAnnotation && <button
+            {singleImageTools && (!fromViewer || client.pickExportFolder) && <button
               data-testid="labelme-export"
               className="btn edit-btn"
               disabled={!snapshot || !client.labelmeExport || labelmeBlocked}
@@ -2682,7 +2714,7 @@ function Workspace({ client }: { client: HostClient }) {
             >
               匯出 LabelMe
             </button>}
-            {!activeAnnotation && <label className="btn" data-testid="labelme-import">
+            {singleImageTools && <label className="btn" data-testid="labelme-import">
               匯入 LabelMe
               <input
                 type="file"
@@ -2799,7 +2831,7 @@ function Workspace({ client }: { client: HostClient }) {
           });
           return applied;
         }}/>}
-      {actionsOpen && <EditActions onCommand={supportsLocal && snapshot?.crop_rect_full && imageSize && !activeAnnotation ? ()=>{setActionsOpen(false);setLocalEditor("command")}:undefined} crop={snapshot?.crop_rect_full} size={imageSize} reasonFor={actionReason} onRun={runAction} onClose={()=>setActionsOpen(false)}/>}
+      {actionsOpen && <EditActions onCommand={supportsLocal && snapshot?.crop_rect_full && imageSize && singleImageTools ? ()=>{setActionsOpen(false);setLocalEditor("command")}:undefined} crop={snapshot?.crop_rect_full} size={imageSize} reasonFor={actionReason} onRun={runAction} onClose={()=>setActionsOpen(false)}/>}
     </div>
   );
 }
