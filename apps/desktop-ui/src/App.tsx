@@ -1,3 +1,4 @@
+import {useDatasetCenter, useDatasetPosition, type DatasetOpen} from "./nativeDataset";
 import { DatasetExplorer, type ExplorerRow } from "./DatasetExplorer";
 import type { QaIssue } from "./host";
 import { allowsShortcut } from "./shortcuts";
@@ -1045,14 +1046,39 @@ function Workspace({ client }: { client: HostClient }) {
     setExploring(false);
   }
 
-  async function selectDataset(discardCurrent: boolean) {
+  const sourceGrant = useViewStore(s => s.grantId);
+  const datasetView = useViewStore(s => s.viewport);
+  const bookmarkIndex = items.findIndex(item => item.item_id === currentItemId);
+  useDatasetPosition(hasNativeAppParent() && !annotationHandoff.current ? sourceGrant : null,
+    bookmarkIndex >= 0 && snapshot ? {
+      item: currentItemId!, name: items[bookmarkIndex].display_name, index: bookmarkIndex + 1,
+      total: datasetItemCount ?? items.length, done: progress.accepted + progress.review,
+      tool, view: {zoom:datasetView.zoom, panX:datasetView.panX, panY:datasetView.panY},
+    } : null);
+  useDatasetCenter(hasNativeAppParent(), value => {
+    if (annotationHandoff.current || savingMaskRef.current || resolvingNavigationRef.current ||
+        snapshot?.draft?.dirty || isNativeAppJobActive(snapshot?.job?.status)) {
+      setUiError("請先完成交接、儲存草稿或等目前工作結束，再從資料集中心開啟。");
+      return;
+    }
+    if (!value.automatic || !useViewStore.getState().datasetId) void selectDataset(false, value);
+  });
+
+  async function selectDataset(discardCurrent: boolean, source?: DatasetOpen) {
     if (!confirmWorkspaceChange()) return;
     if (!beginFolderAction("dataset")) return;
     try {
-      const grant = await client.pickerOpenFolder("dataset");
+      const grant = source?.grant ?? await client.pickerOpenFolder("dataset");
       await releaseWorkspace();
       const opened = await client.datasetsOpen(grant.grant_id);
       const listed = await client.datasetsListItems(opened.dataset_id);
+      const wanted = source?.position.item;
+      while (wanted && listed.next_cursor && !listed.items.some(i => i.item_id === wanted)) {
+        const page = await client.datasetsListItems(opened.dataset_id, listed.next_cursor);
+        if (page.next_cursor === listed.next_cursor) break;
+        listed.items.push(...page.items);
+        listed.next_cursor = page.next_cursor;
+      }
       await mutationQueue.current;
       const state = useViewStore.getState();
       const current = state.snapshot;
@@ -1075,7 +1101,20 @@ function Workspace({ client }: { client: HostClient }) {
       setRoiNote(null);
       const first = listed.items.find(item=>item.thumbnail_token!==null) ?? listed.items[0];
       if (state.outputGrantId) await refreshDatasetWorkStatus(opened.dataset_id);
-      if (first && useViewStore.getState().datasetId === opened.dataset_id) void openItem(first.item_id, undefined, true);
+      const target = listed.items.find(i=>i.item_id===wanted) ?? first;
+      if (target && useViewStore.getState().datasetId === opened.dataset_id) {
+        const openedItem = openItem(target.item_id, undefined, true);
+        if (!source) return;
+        await openedItem;
+        if (source && target.item_id === wanted && useViewStore.getState().currentItemId === wanted) {
+          const {view,tool:previous} = source.position;
+          if (view && [view.zoom,view.panX,view.panY].every(Number.isFinite) && view.zoom>0) {
+            useViewStore.getState().setViewport({zoom:view.zoom,panX:view.panX,panY:view.panY,dpr:1});
+          }
+          if (previous && ["roi","edit-region","point","point-remove","prompt-select","brush","erase","lock-region","pan"].includes(previous))
+            setTool(previous as typeof tool);
+        } else if (wanted) setRoiNote("上次的影像已移除，已開啟第一張。");
+      }
     } catch (error) {
       handleFolderError(error, "dataset");
     } finally {

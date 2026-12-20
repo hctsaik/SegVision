@@ -279,3 +279,16 @@ def test_discovery_rejects_source_and_gold_links_outside_the_granted_root(
         gold_link.rmdir()
     else:
         gold_link.unlink()
+
+
+def test_verified_relink_keeps_draft_keys_but_reads_only_the_new_root(tmp_path: Path):
+    old = tmp_path.resolve() / "photos"
+    _write_image(old / "sub" / "image.png")
+    before = open_dataset(str(old), grant_id="first")
+    new = old.with_name("moved")
+    old.rename(new)
+    after = open_dataset(str(new), grant_id="next", identity_root=str(old))
+    assert after.dataset_id == before.dataset_id
+    assert [item.item_id for item in after.items] == [item.item_id for item in before.items]
+    assert after.root == new and after.items[0].path == new / "sub" / "image.png"
+    assert open_dataset(str(new), grant_id="other").dataset_id != before.dataset_id

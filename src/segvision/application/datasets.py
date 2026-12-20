@@ -172,7 +172,7 @@ def _find_gold(root: Path, path: Path) -> Path | None:
     return None
 
 
-def open_dataset(resolved_path: str, *, grant_id: str) -> Dataset:
+def open_dataset(resolved_path: str, *, grant_id: str, identity_root: str | None = None) -> Dataset:
     root = Path(resolved_path)
     if not root.exists():
         raise ProtocolError("not_found", "dataset path does not exist")
@@ -187,10 +187,12 @@ def open_dataset(resolved_path: str, *, grant_id: str) -> Dataset:
         class_id = DEFAULT_CLASS_ID
         paths = _discover_paths(root)
         labels = tuple(dict(label) for label in DEFAULT_PROJECT_LABELS)
+    # Relinking retains the draft namespace. All I/O still uses the current grant.
+    namespace = Path(identity_root) if identity_root else root
     items: list[DatasetItem] = []
     for path in paths:
         relative = path.relative_to(root)
-        item_id = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:16]
+        item_id = hashlib.sha256(str(namespace / relative).encode("utf-8")).hexdigest()[:16]
         items.append(
             DatasetItem(
                 item_id=item_id,
@@ -205,7 +207,7 @@ def open_dataset(resolved_path: str, *, grant_id: str) -> Dataset:
     # A Host grant is a short-lived access capability, not the identity of the
     # folder. Reauthorizing the same canonical root must keep the same dataset
     # namespace so saved drafts remain discoverable after a picker is reopened.
-    dataset_id = hashlib.sha256(f"segvision-dataset:{root}".encode("utf-8")).hexdigest()[:16]
+    dataset_id = hashlib.sha256(f"segvision-dataset:{namespace}".encode("utf-8")).hexdigest()[:16]
     return Dataset(dataset_id, root.name, root, class_id, items, labels)
 
 

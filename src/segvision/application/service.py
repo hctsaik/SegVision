@@ -396,10 +396,10 @@ class DesktopApplication:
             sess.persist["draft"] = {"state": "failed", "dirty": True, "error": str(exc)}
             body["draft"] = dict(sess.persist["draft"])
 
-    def open_dataset(self, *, grant_id: str, resolved_path: str) -> dict[str, Any]:
+    def open_dataset(self, *, grant_id: str, resolved_path: str, identity_root: str | None = None) -> dict[str, Any]:
         if not resolved_path:
             raise ProtocolError("unauthorized", "host must resolve the dataset grant")
-        ds = open_dataset(resolved_path, grant_id=grant_id)
+        ds = open_dataset(resolved_path, grant_id=grant_id, identity_root=identity_root)
         self._lookahead.clear()
         old_workspace = self._batch_workspaces.pop(ds.dataset_id, None)
         if old_workspace is not None:

@@ -244,7 +244,8 @@ def create_app(
         path = _require_host_path(request)
         if body.get("validate_only") is True:
             return application.validate_dataset_grant(str(grant_id), path)
-        return application.open_dataset(grant_id=str(grant_id), resolved_path=path)
+        identity = decode_host_path(request.headers.get("x-segvision-dataset-origin"))
+        return application.open_dataset(grant_id=str(grant_id), resolved_path=path, identity_root=identity)
 
     @app.post(ANNOTATION_UPLOAD_PATH)
     async def annotation_handoff_open(request: Request) -> dict[str, Any]:
